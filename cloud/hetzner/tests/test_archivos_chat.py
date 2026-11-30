@@ -1,6 +1,6 @@
 """Archivos que Donna entrega EN EL CHAT (tarjeta con ver/descargar) en lugar de «enviarlos por Telegram»: cola por respuesta, almacén, vista previa,
 conversación guardada y aviso cuando Donna afirma haber adjuntado algo que no se adjuntó."""
-import json, os, sys, tempfile, threading, unittest, urllib.error, urllib.request
+import json, os, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 SERVICES = os.path.join(os.path.dirname(__file__), "..", "services")
@@ -378,6 +378,39 @@ class CorregirMemoria(unittest.TestCase):
         src = open(os.path.join(SERVICES, "louis_core.py")).read()
         for frase in ("CUANDO POLO TE CORRIGE UN DATO", "si dijo «la lleva Kawiil», pon Kawiil", "LO QUE NO PUEDES HACER", "NO puedes enviar mensajes de Slack", "NO puedes crear prospectos"):
             self.assertIn(frase, src)
+
+
+class AdjuntosEnElChat(unittest.TestCase):
+    """Una foto recién subida tarda unos segundos en leerse: el servidor espera. Y el aviso de «no se adjuntó nada» no sale por mencionar Telegram."""
+    def test_se_espera_a_que_termine_de_leerse_la_foto(self):
+        m = app_media.register_bytes(b"\x89PNG fake", "IMG_3791.png", user="polo")
+        app_media._update(m["id"], estado="procesando")
+        def termina():
+            time.sleep(1.5)
+            app_media._update(m["id"], estado="listo", texto_chars=20)
+            (app_media._dir(m["id"]) / "text.txt").write_text("Captura de Telegram: recordatorio de SJF y tesis, 7:00 am")
+        threading.Thread(target=termina, daemon=True).start()
+        t0 = time.time()
+        app_media.esperar_listos([m["id"]], timeout=10, paso=0.2)
+        self.assertLess(time.time() - t0, 6)                                                        # esperó lo que tardó, no los 10 s completos
+        ctx = app_media.contexto_para_chat([m["id"]])
+        self.assertIn("recordatorio de SJF y tesis", ctx)                                           # Donna recibe lo que dice la imagen, no «todavía se procesa»
+        self.assertNotIn("todavía se está procesando", ctx)
+
+    def test_si_tarda_demasiado_no_se_queda_colgado(self):
+        m = app_media.register_bytes(b"x" * 20, "audio.m4a", user="polo")
+        app_media._update(m["id"], estado="procesando")
+        t0 = time.time()
+        app_media.esperar_listos([m["id"]], timeout=1.0, paso=0.2)
+        self.assertLess(time.time() - t0, 3)
+        self.assertIn("todavía se está procesando", app_media.contexto_para_chat([m["id"]]))        # entonces sí se le dice a Donna que aún no está lista
+
+    def test_mencionar_telegram_no_dispara_el_aviso_de_archivo_no_adjuntado(self):
+        for t in ("✅ Briefing matutino cancelado. A partir de mañana no llega nada automático por Telegram.",
+                  "El mensaje que te llegó por Telegram venía del scheduler del briefing."):
+            self.assertIsNone(g._AFIRMA_ENVIO.search(t), t)
+        for t in ("Enviado por Telegram — CPS.docx", "📎 Contrato_FINAL.pdf", "Ya te lo mandé por Telegram"):
+            self.assertTrue(g._AFIRMA_ENVIO.search(t), t)
 
 
 if __name__ == "__main__":

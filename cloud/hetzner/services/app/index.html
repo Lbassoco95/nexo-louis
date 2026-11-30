@@ -1116,6 +1116,11 @@ async function sendMsg(text,art,pre){
   text=(text||'').trim();
   if(!pre&&PEND.some(a=>a.state==='subiendo')){toast('Espera a que termine de subir el adjunto');return}
   const atts=pre?[]:PEND.filter(a=>a.id&&a.state!=='error');
+  if(!pre){                                          // nunca se pierde un adjunto en silencio
+    const malos=PEND.filter(a=>a.state==='error');
+    if(malos.length&&!confirm('No se pudo '+(malos.length>1?'subir o leer estos adjuntos':'subir o leer este adjunto')+': '+malos.map(a=>a.name+' ('+String(a.label||'error').replace('⚠️ ','')+')').join('; ')+'.\n\n¿Envío el mensaje SIN '+(malos.length>1?'ellos':'él')+'?'))return;
+    if(!atts.length&&!malos.length&&/(adjunt[eé]|te (mando|env[ií]o|paso)\s+(una |la |el )?(foto|imagen|captura|archivo|documento|pdf)|esta (foto|imagen|captura))/i.test(text)&&!confirm('Dices que adjuntaste algo, pero no hay ningún archivo adjunto en este mensaje (puede que no se haya subido). ¿Lo envío sin adjunto?'))return;
+  }
   if(!text&&!atts.length)return;
   if(!text)text='Revisa lo que te mando.';
   const attIds=pre?(pre.attIds||[]):atts.map(a=>a.id);

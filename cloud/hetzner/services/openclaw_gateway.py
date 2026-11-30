@@ -302,7 +302,7 @@ _VOZ_BLOQUE = (
 
 # Donna a veces dice «adjunto/enviado por Telegram» sin haber entregado nada (Telegram está apagado y la app no tiene «clip»): si la respuesta lo afirma
 # y esta respuesta NO trajo ningún archivo, se avisa claro en lugar de dejar creer que llegó.
-_AFIRMA_ENVIO = re.compile(r"📎|por telegram|enviado por|te lo (?:mand|envi)é por (?:telegram|aquí)", re.I)
+_AFIRMA_ENVIO = re.compile(r"📎|enviado por telegram\s*[—–-]|te (?:lo|la|los|las) (?:mand|envi)é por telegram", re.I)       # afirma haber MANDADO un archivo (no cualquier mención de Telegram)
 _AVISO_SIN_ARCHIVO = "\n\n⚠️ En este mensaje NO se adjuntó ningún archivo: no se envió nada. Pídemelo de nuevo («mándame el documento») y lo intento otra vez."
 
 
@@ -2895,6 +2895,7 @@ class Handler(BaseHTTPRequestHandler):
         user_msg, history = _split_messages(body.get("messages", []))
         adj = body.get("attachments")
         if isinstance(adj, list) and adj:
+            app_media.esperar_listos([str(x) for x in adj])                 # una foto recién subida tarda unos segundos en leerse: se espera, en vez de decirle a Donna «todavía se procesa»
             ctx = app_media.contexto_para_chat([str(x) for x in adj])
             if ctx:
                 user_msg = f"{user_msg}\n\n{ctx}"

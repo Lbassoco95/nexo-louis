@@ -790,6 +790,16 @@ def file_path(mid: str):
     return (p, m) if p.exists() else (None, None)
 
 
+def esperar_listos(ids: list, timeout: float = 45.0, paso: float = 1.0) -> None:
+    """Espera (hasta `timeout` s) a que los adjuntos que aún se están leyendo (una foto con visión, un audio) terminen, para que Donna reciba su contenido y no el «todavía se está procesando»."""
+    fin = time.time() + timeout
+    pend = [i for i in (ids or [])[:10] if isinstance(i, str) and ID_RE.match(i)]
+    while pend and time.time() < fin:
+        pend = [i for i in pend if (_meta(i) or {}).get("estado") in ("en cola", "procesando")]
+        if pend:
+            time.sleep(paso)
+
+
 def contexto_para_chat(ids: list, max_chars: int = 3500) -> str:
     """Bloque que se antepone al mensaje de Polo con lo que contienen sus adjuntos (compacto: lo demás, con adjuntos_leer)."""
     partes = []
