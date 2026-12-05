@@ -280,65 +280,57 @@ def telegram_download_file(token: str, file_path: str, dest: Path):
         shutil.copyfileobj(resp, out)
 
 
-# ===== Whisper transcripción =====
+# ===== Whisper transcripción (auto-detect idioma; ES = conversación con Polo) =====
+import whisper_stt as _wstt
+
 def transcribe_audio(audio_ogg: Path) -> str:
-    whisper_bin = find_binary(WHISPER_CANDIDATES)
-    ffmpeg_bin = find_binary(FFMPEG_CANDIDATES)
+    """Transcribe y empaqueta para el LLM (traduce al ES si el audio no es español)."""
+    whisper_bin = find_binary(WHISPER_CANDIDATES) or _wstt.find_binary(WHISPER_CANDIDATES)
+    ffmpeg_bin = find_binary(FFMPEG_CANDIDATES) or _wstt.find_binary(FFMPEG_CANDIDATES)
     if not whisper_bin:
         return "(error: whisper no instalado)"
     if not ffmpeg_bin:
         return "(error: ffmpeg no instalado)"
-    if not WHISPER_MODEL.exists():
-        return f"(error: modelo whisper no encontrado en {WHISPER_MODEL})"
-
-    # Modelos por orden de preferencia: medium (mejor precisión) → small → base
-    # (más rápidos). Si medium se tarda demasiado en CPU, degradamos en vez de fallar.
     whisper_dir = WHISPER_MODEL.parent
-    modelos = [(n, whisper_dir / f"ggml-{n}.bin", tout)
-               for n, tout in (("medium", 240), ("small", 150), ("base", 90))
-               if (whisper_dir / f"ggml-{n}.bin").exists()]
-    if not modelos:
-        return f"(error: no encontré ningún modelo whisper en {whisper_dir})"
-    threads = str(max(4, os.cpu_count() or 4))  # usa todos los cores → mucho más rápido
+    if not any(whisper_dir.glob("ggml-*.bin")):
+        return f"(error: modelo whisper no encontrado en {whisper_dir})"
+    texto, lang = _wstt.transcribe_file(
+        audio_ogg,
+        whisper_bin=whisper_bin,
+        ffmpeg_bin=ffmpeg_bin,
+        whisper_dir=whisper_dir,
+        language="auto",
+    )
+    if texto.startswith("(error") or texto.startswith("(no pude"):
+        return texto
+    # Lo que ve el modelo (y se usa como user_input): con instrucción de traducción si aplica.
+    return _wstt.format_for_llm(texto, lang)
 
-    with tempfile.TemporaryDirectory() as td:
-        wav_path = Path(td) / "audio.wav"
-        r = subprocess.run(
-            [ffmpeg_bin, "-y", "-i", str(audio_ogg), "-ar", "16000", "-ac", "1", str(wav_path)],
-            capture_output=True, text=True,
-        )
-        if r.returncode != 0:
-            log.error(f"ffmpeg falló: {r.stderr}")
-            return "(error convirtiendo audio)"
 
-        ultimo = ""
-        for nombre, modelo, tout in modelos:
-            of = Path(td) / f"transcript_{nombre}"
-            try:
-                r = subprocess.run(
-                    [whisper_bin, "-m", str(modelo), "-f", str(wav_path),
-                     "-l", "es", "-t", threads, "-otxt", "-of", str(of), "--no-prints"],
-                    capture_output=True, text=True, timeout=tout,
-                )
-            except subprocess.TimeoutExpired:
-                log.warning(f"whisper '{nombre}' excedió {tout}s; pruebo un modelo más ligero")
-                ultimo = f"timeout {tout}s ({nombre})"
-                continue
-            if r.returncode != 0:
-                log.error(f"whisper '{nombre}' falló: {r.stderr[:300]}")
-                ultimo = (r.stderr or "")[:200]
-                continue
-            txt_path = of.with_suffix(".txt")
-            texto = txt_path.read_text().strip() if txt_path.exists() else r.stdout.strip()
-            if texto:
-                if nombre != modelos[0][0]:
-                    log.info(f"Transcrito con modelo de respaldo '{nombre}'")
-                return texto
-            ultimo = "transcripción vacía"
-        log.error(f"todos los modelos whisper fallaron: {ultimo}")
-        return ("(no pude transcribir el audio — está muy largo o el servidor está "
-                "saturado; intenta de nuevo o mándalo más corto)")
-
+def transcribe_audio_for_display(audio_ogg: Path) -> tuple:
+    """(texto_para_mostrar_a_Polo, texto_para_LLM)."""
+    whisper_bin = find_binary(WHISPER_CANDIDATES) or _wstt.find_binary(WHISPER_CANDIDATES)
+    ffmpeg_bin = find_binary(FFMPEG_CANDIDATES) or _wstt.find_binary(FFMPEG_CANDIDATES)
+    if not whisper_bin:
+        err = "(error: whisper no instalado)"
+        return err, err
+    if not ffmpeg_bin:
+        err = "(error: ffmpeg no instalado)"
+        return err, err
+    whisper_dir = WHISPER_MODEL.parent
+    if not any(whisper_dir.glob("ggml-*.bin")):
+        err = f"(error: modelo whisper no encontrado en {whisper_dir})"
+        return err, err
+    texto, lang = _wstt.transcribe_file(
+        audio_ogg,
+        whisper_bin=whisper_bin,
+        ffmpeg_bin=ffmpeg_bin,
+        whisper_dir=whisper_dir,
+        language="auto",
+    )
+    if texto.startswith("(error") or texto.startswith("(no pude"):
+        return texto, texto
+    return _wstt.format_for_user(texto, lang), _wstt.format_for_llm(texto, lang)
 
 # ===== Main loop =====
 # ═══════════════════════════════════════════════════════════════════════════
@@ -537,15 +529,15 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
             with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tmp:
                 tmp_path = Path(tmp.name)
             telegram_download_file(telegram_token, file_path, tmp_path)
-            transcript = transcribe_audio(tmp_path)
+            shown, for_llm = transcribe_audio_for_display(tmp_path)
             tmp_path.unlink(missing_ok=True)
-            log.info(f"Transcripción: {transcript[:200]}")
+            log.info(f"Transcripción: {shown[:200]}")
             telegram_send_message(
                 telegram_token, chat_id,
-                f"📝 Te escuché:\n«{transcript}»",
+                f"📝 Te escuché:\n«{shown}»",
                 parse_mode=None,
             )
-            user_input = transcript
+            user_input = for_llm
         except Exception as e:
             log.exception("Error procesando audio")
             telegram_send_message(telegram_token, chat_id, f"❌ Error procesando audio: {e}", parse_mode=None)

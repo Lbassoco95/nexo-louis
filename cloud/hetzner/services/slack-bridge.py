@@ -22,7 +22,6 @@ import sys
 import base64
 import tempfile
 import logging
-import subprocess
 import urllib.request
 from pathlib import Path
 
@@ -124,44 +123,34 @@ def main():
                 sys_prompt = core.load_system_prompt(channel="slack")
                 return core.call_claude_with_image(api_key, sys_prompt, img_b64, media_type, prompt_text or "")
             elif mimetype.startswith("audio/") or mimetype in ("video/mp4", "video/webm"):
-                # Transcribir con whisper. Modelos por preferencia: medium → small →
-                # base; degrada si medium se tarda demasiado (CPU) para no fallar.
-                whisper_bin = "/usr/local/bin/whisper-cli"
-                ffmpeg_bin = "/usr/bin/ffmpeg"
+                # Whisper con -l auto: detecta chino/inglés/etc. al revisar con terceros;
+                # el modelo responde a Polo en español y traduce cuando hace falta.
+                import whisper_stt as _wstt
+                whisper_bin = _wstt.find_binary([
+                    "/usr/local/bin/whisper-cli", "/usr/local/bin/whisper-cpp",
+                    "/opt/homebrew/bin/whisper-cli", "/opt/homebrew/bin/whisper-cpp",
+                ])
+                ffmpeg_bin = _wstt.find_binary([
+                    "/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg",
+                ])
                 whisper_dir = HOME_OC / "whisper-models"
-                modelos = [(n, whisper_dir / f"ggml-{n}.bin", tout)
-                           for n, tout in (("medium", 240), ("small", 150), ("base", 90))
-                           if (whisper_dir / f"ggml-{n}.bin").exists()]
-                if not Path(whisper_bin).exists() or not modelos:
+                if not whisper_bin or not ffmpeg_bin or not any(whisper_dir.glob("ggml-*.bin")):
                     return "(audio recibido pero whisper no está instalado en este servidor)"
-                threads = str(max(4, os.cpu_count() or 4))
-                transcript = ""
-                with tempfile.TemporaryDirectory() as td:
-                    wav = Path(td) / "audio.wav"
-                    subprocess.run([ffmpeg_bin,"-y","-i",str(tmp_path),"-ar","16000","-ac","1",str(wav)], capture_output=True, timeout=60)
-                    for nombre, modelo, tout in modelos:
-                        of = Path(td) / f"t_{nombre}"
-                        try:
-                            r = subprocess.run(
-                                [whisper_bin,"-m",str(modelo),"-f",str(wav),"-l","es","-t",threads,"-otxt","-of",str(of),"--no-prints"],
-                                capture_output=True, text=True, timeout=tout,
-                            )
-                        except subprocess.TimeoutExpired:
-                            continue
-                        if r.returncode != 0:
-                            continue
-                        tx_path = of.with_suffix(".txt")
-                        transcript = tx_path.read_text().strip() if tx_path.exists() else r.stdout.strip()
-                        if transcript:
-                            break
-                # Devuelve transcript + procesa como texto normal vía LLM
-                if not transcript:
-                    return "(no logré transcribir el audio — muy largo o servidor saturado; intenta de nuevo o más corto)"
-                composed = (prompt_text + "\n\n" if prompt_text else "") + f"Transcripción del audio: {transcript}"
-                # Procesar con Haiku (o Claude si tiene tools)
+                texto, lang = _wstt.transcribe_file(
+                    tmp_path,
+                    whisper_bin=whisper_bin,
+                    ffmpeg_bin=ffmpeg_bin,
+                    whisper_dir=whisper_dir,
+                    language="auto",
+                )
+                if texto.startswith("(error") or texto.startswith("(no pude"):
+                    return texto
+                shown = _wstt.format_for_user(texto, lang)
+                for_llm = _wstt.format_for_llm(texto, lang)
+                composed = (prompt_text + "\n\n" if prompt_text else "") + f"Transcripción del audio:\n{for_llm}"
                 sys_prompt = core.load_system_prompt(channel="slack")
                 resp, _ = core.call_llm(api_key, sys_prompt, [], composed)
-                return f"📝 *Te escuché:* «{transcript}»\n\n{resp}"
+                return f"📝 *Te escuché:* «{shown}»\n\n{resp}"
             else:
                 return f"(archivo {slack_file.get('name','?')} tipo {mimetype} aún no se procesa)"
         finally:
