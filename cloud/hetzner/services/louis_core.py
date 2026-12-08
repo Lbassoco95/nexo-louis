@@ -2500,6 +2500,13 @@ def _donna_fields(text, *, update=False):
     return (parts[0].strip(), fields) if not update else fields
 
 
+_DONNA_PRIVATE_NOTICE = "Usa la PWA, Telegram o un DM de Slack desde una cuenta autorizada."
+
+
+def _donna_allowed():
+    return getattr(_TURN, "donna_allowed", True)
+
+
 def try_deterministic_task_capture(user_message: str) -> str | None:
     """Captura encargos personales explícitos sin depender del modelo."""
     if not user_message:
@@ -2520,6 +2527,8 @@ def try_deterministic_task_capture(user_message: str) -> str | None:
         return None
     if len(body) < 6 or len(body.split()) < 2:  # exige sustancia, evita falsos positivos
         return None
+    if not _donna_allowed():
+        return _DONNA_PRIVATE_NOTICE
     try:
         title, fields = _donna_fields(body)
         history = getattr(_TURN, "history_file", None)
@@ -2582,8 +2591,8 @@ def _donna_route(message, history):
     msg = (message or "").strip()
     dispatch = re.fullmatch(r"delega\s+#(\d{1,12})\s+a\s+([^\r\n]+)", msg, re.I)
     if dispatch:
-        if not getattr(_TURN, "donna_dispatch_allowed", True):
-            return "Usa la PWA, Telegram o un DM de Slack desde una cuenta autorizada para delegar."
+        if not _donna_allowed():
+            return _DONNA_PRIVATE_NOTICE
         try:
             client = _donna_kawiil()
         except ValueError as exc:
@@ -2600,6 +2609,8 @@ def _donna_route(message, history):
                if item.get("role") == "user" and isinstance(item.get("content"), str)))
     if not (update or detail or listing or clarification):
         return None
+    if not _donna_allowed():
+        return _DONNA_PRIVATE_NOTICE
     registry = _donna_registry()
     if update or detail:
         number = int((update[2] if update else task_id[1]))
@@ -8338,7 +8349,7 @@ def _distill_save_state(today: str, resumen: str):
 def _distill_collect_today(today: str, max_chars: int = 18000) -> str:
     """Junta los turnos de HOY (telegram+slack+app) en un transcript para destilar."""
     turns = []
-    for fname in ("telegram-history.jsonl", "slack-history.jsonl", "app-history.jsonl"):
+    for fname in ("telegram-history.jsonl", "slack-history.jsonl", "slack-public-history.jsonl", "app-history.jsonl"):
         p = SPACE / fname
         if not p.exists():
             continue
@@ -9240,6 +9251,8 @@ MEXICANIZE_DOCTRINE = (
 
 
 def execute_tool(name: str, args: dict) -> str:
+    if name in ("completar_pendiente", "reemplazar_pendiente") and not _donna_allowed():
+        return _DONNA_PRIVATE_NOTICE
     """Ejecuta un tool y devuelve resultado como string."""
     try:
         if name == "read_memory":
@@ -10213,14 +10226,18 @@ def call_llm(
     user_message: str,
     history_file: Path | None = None,
     *,
-    donna_dispatch_allowed: bool = True,
+    donna_allowed: bool = True,
 ) -> tuple:
     """Punto de entrada único (Telegram, Slack, app, API). Enruta con `_call_llm_impl` y después verifica que
     las cifras de Kawiil Central de la respuesta vengan de una consulta real (ver guard_unverified_business_data).
     Returns: (response, model_used)."""
     _TURN.ok, _TURN.failed, _TURN.history_file = [], [], history_file
-    _TURN.donna_dispatch_allowed = donna_dispatch_allowed
-    response, model_used = _call_llm_impl(api_key, system_prompt, history, user_message, history_file=history_file)
+    previous_permission = _donna_allowed()
+    _TURN.donna_allowed = donna_allowed
+    try:
+        response, model_used = _call_llm_impl(api_key, system_prompt, history, user_message, history_file=history_file)
+    finally:
+        _TURN.donna_allowed = previous_permission
     try:
         response = guard_unverified_business_data(
             response, list(getattr(_TURN, "ok", [])), list(getattr(_TURN, "failed", [])))
@@ -10275,6 +10292,8 @@ def _call_llm_impl(
     m_cierre = re.match(r"(?i)^\s*cierra(?:r)?\s+(?:los\s+)?(?:pendientes?\s+)?"
                         r"(todos\s+los\s+sugeridos|\d[\d,\sy]*)\s*$", user_message or "")
     if m_cierre:
+        if not _donna_allowed():
+            return _DONNA_PRIVATE_NOTICE, "pendientes"
         _mark_last_route("cierre-steward")
         return aplicar_cierres_steward(m_cierre.group(1)), "cierre-steward"
 
@@ -10449,6 +10468,8 @@ def _call_llm_impl(
 
 def _anthropic_auth_fallback(message, *, use_deepseek=True):
     if needs_operational_context(message) or _DONNA_SOURCE_RE.search(message or ""):
+        if not _donna_allowed():
+            return f"{ANTHROPIC_AUTH_NOTICE}\n\n{_DONNA_PRIVATE_NOTICE}", "pendientes-fallback"
         local = _donna_listing(_donna_registry())
         return f"{ANTHROPIC_AUTH_NOTICE}\n\n{local}", "pendientes-fallback"
     if use_deepseek:

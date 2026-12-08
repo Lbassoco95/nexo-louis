@@ -188,7 +188,7 @@ def test_dispatch_and_poll_use_separate_tokens_and_keep_local_open(tasks, monkey
         return MockResponse({"task_id": job})
 
     monkeypatch.setattr(client.opener, "open", open_request)
-    blocked, _ = core.call_llm("", "", [], f"Delega #{task_id} a amatl", donna_dispatch_allowed=False)
+    blocked, _ = core.call_llm("", "", [], f"Delega #{task_id} a amatl", donna_allowed=False)
     assert "cuenta autorizada" in blocked and not calls
     answer, _ = core.call_llm("", "", [], f"Delega #{task_id} a amatl")
     assert job in answer
@@ -203,6 +203,17 @@ def test_dispatch_and_poll_use_separate_tokens_and_keep_local_open(tasks, monkey
     assert number == task_id and "Terminó" in message
     tasks.mark_notified(number, event)
     assert not list(tasks.notifications(NOW.date()))
+
+
+@pytest.mark.parametrize("message", ["mis pendientes", "Pendiente: cerrar cliente norte", "Estado #1",
+                                    "Actualiza #1: estado: hecho", "cierra todos los sugeridos"])
+def test_untrusted_slack_cannot_access_registry(tasks, monkeypatch, message):
+    def forbidden():
+        pytest.fail("el turno no autorizado llegó al registro")
+
+    monkeypatch.setattr(core, "_donna_registry", forbidden)
+    answer, _ = core.call_llm("", "", [], message, donna_allowed=False)
+    assert answer == core._DONNA_PRIVATE_NOTICE
 
 
 def test_uncertain_dispatch_never_resends(tasks, monkeypatch):

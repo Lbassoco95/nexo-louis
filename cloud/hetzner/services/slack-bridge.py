@@ -50,7 +50,8 @@ else:
     HOME_OC = HOME / ".openclaw"
 SPACE = HOME_OC / "spaces" / "general"
 CREDS_SLACK = HOME_OC / "credentials" / "slack.env"
-HISTORY_FILE = SPACE / "slack-history.jsonl"
+PUBLIC_HISTORY = SPACE / "slack-public-history.jsonl"
+PRIVATE_HISTORY = SPACE / "slack-private-history.jsonl"
 LOG_DIR = HOME_OC / "logs"
 LOG_FILE = LOG_DIR / "slack-bridge.log"
 
@@ -75,7 +76,8 @@ def load_credentials():
         )
         sys.exit(1)
     allowed_users = [
-        u.strip() for u in (creds.get("SLACK_ALLOWED_USERS") or "").split(",") if u.strip()
+        u.strip() for u in (os.environ.get("SLACK_ALLOWED_USERS", creds.get("SLACK_ALLOWED_USERS", ""))).split(",")
+        if u.strip()
     ]
     return bot_token, app_token, allowed_users
 
@@ -167,7 +169,7 @@ def main():
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    def _handle(text: str, user: str, channel: str, thread_ts: str = None) -> str:
+    def _handle(text: str, user: str, channel: str, *, is_dm: bool = False) -> str:
         """Procesa el texto y devuelve respuesta formateada para Slack."""
         if not text or not text.strip():
             return None
@@ -176,8 +178,10 @@ def main():
             text = text.replace(f"<@{bot_user_id}>", "").strip()
 
         # Historia: agregamos el mensaje crudo (texto del usuario)
-        core.append_history(HISTORY_FILE, "user", text)
-        history = core.load_history(HISTORY_FILE, max_turns=16)[:-1]
+        donna_allowed = is_dm and user in allowed_users
+        history_file = PRIVATE_HISTORY if donna_allowed else PUBLIC_HISTORY
+        core.append_history(history_file, "user", text)
+        history = core.load_history(history_file, max_turns=16)[:-1]
 
         system_prompt = core.load_system_prompt(channel="slack")
         # Pequeño hint para el LLM sobre el contexto Slack
@@ -189,11 +193,11 @@ def main():
         system_prompt = system_prompt + ctx_hint
 
         response, model_used = core.call_llm(
-            api_key, system_prompt, history, text, history_file=HISTORY_FILE,
-            donna_dispatch_allowed=not thread_ts and user in allowed_users,
+            api_key, system_prompt, history, text, history_file=history_file,
+            donna_allowed=donna_allowed,
         )
         log.info(f"← {model_used} respondió a {user} en {channel} ({len(response)} chars)")
-        core.append_history(HISTORY_FILE, "assistant", response)
+        core.append_history(history_file, "assistant", response)
         return core.format_for_slack(response)
 
     def _allowed(user: str) -> bool:
@@ -221,7 +225,7 @@ def main():
                     if resp:
                         say(text=core.format_for_slack(resp), thread_ts=thread_ts, mrkdwn=True)
                 return
-            response = _handle(text, user, channel, thread_ts)
+            response = _handle(text, user, channel)
             if response:
                 say(text=response, thread_ts=thread_ts, mrkdwn=True)
         except Exception as e:
@@ -256,7 +260,7 @@ def main():
                     if resp:
                         say(text=core.format_for_slack(resp), mrkdwn=True)
                 return
-            response = _handle(text, user, channel)
+            response = _handle(text, user, channel, is_dm=True)
             if response:
                 say(text=response, mrkdwn=True)
         except Exception as e:

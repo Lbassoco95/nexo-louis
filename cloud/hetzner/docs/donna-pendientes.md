@@ -1,6 +1,6 @@
 # Pendientes de Donna
 
-Desde la PWA, Telegram o Slack:
+Desde la PWA, Telegram o un DM de Slack de un usuario en `SLACK_ALLOWED_USERS` (si está vacío, no hay acceso al registro desde Slack):
 
 - `Pendiente: revisar contratos | proyecto: Vizum | vence: 2027-01-15`
 - `Seguimiento: confirmar respuesta con Fernando | revisar: 2027-01-12`
