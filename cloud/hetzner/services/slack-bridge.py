@@ -109,7 +109,7 @@ def main():
         with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
             f.write(resp.read())
 
-    def _process_file(slack_file: dict, prompt_text: str) -> str:
+    def _process_file(slack_file: dict, prompt_text: str, *, donna_allowed: bool = False) -> str:
         """Procesa un archivo de Slack — imagen → vision, audio → whisper."""
         url = slack_file.get("url_private_download") or slack_file.get("url_private")
         mimetype = (slack_file.get("mimetype") or "").lower()
@@ -162,7 +162,7 @@ def main():
                 composed = (prompt_text + "\n\n" if prompt_text else "") + f"Transcripción del audio: {transcript}"
                 # Procesar con Haiku (o Claude si tiene tools)
                 sys_prompt = core.load_system_prompt(channel="slack")
-                resp, _ = core.call_llm(api_key, sys_prompt, [], composed)
+                resp, _ = core.call_llm(api_key, sys_prompt, [], composed, donna_allowed=donna_allowed)
                 return f"📝 *Te escuché:* «{transcript}»\n\n{resp}"
             else:
                 return f"(archivo {slack_file.get('name','?')} tipo {mimetype} aún no se procesa)"
@@ -256,7 +256,7 @@ def main():
         try:
             if files:
                 for f in files:
-                    resp = _process_file(f, text)
+                    resp = _process_file(f, text, donna_allowed=user in allowed_users)
                     if resp:
                         say(text=core.format_for_slack(resp), mrkdwn=True)
                 return

@@ -258,7 +258,8 @@ def test_dispatch_and_poll_use_separate_tokens_and_keep_local_open(tasks, monkey
 
 
 @pytest.mark.parametrize("message", ["mis pendientes", "Pendiente: cerrar cliente norte", "Estado #1",
-                                    "Actualiza #1: estado: hecho", "cierra todos los sugeridos"])
+                                    "Actualiza #1: estado: hecho", "cierra todos los sugeridos",
+                                    "Resumen de mis pendientes\n\nTranscripción del audio: hola"])
 def test_untrusted_slack_cannot_access_registry(tasks, monkeypatch, message):
     def forbidden():
         pytest.fail("el turno no autorizado llegó al registro")
