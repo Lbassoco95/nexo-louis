@@ -262,6 +262,11 @@ def test_split_document_request_after_question_with_quoted_punctuation():
     assert core.split_donna_provenance_document(f"{question} Y prepara el informe") == (question, "prepara el informe")
 
 
+def test_split_document_request_on_new_line_without_question_mark():
+    question = "¿De dónde salió #1"
+    assert core.split_donna_provenance_document(f"{question}\nHazme un PDF") == (question, "Hazme un PDF")
+
+
 @pytest.mark.parametrize("request_text", ["Hazme un PDF", "Genera un documento", "Prepara el informe"])
 @pytest.mark.parametrize("by_id", [True, False])
 def test_telegram_answers_provenance_and_generates_explicit_document(tasks, tmp_path, monkeypatch, request_text, by_id):
