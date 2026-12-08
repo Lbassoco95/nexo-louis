@@ -5810,8 +5810,16 @@ def _guardar_generado(content: bytes, filename: str) -> str | None:
         sub = GENERATED_DIR / _dt.date.today().strftime("%Y-%m")
         sub.mkdir(parents=True, exist_ok=True)
         dest = sub / filename
-        dest.write_bytes(content)
-        return str(dest)
+        stem, ext = dest.stem, dest.suffix
+        suffix = 1
+        while True:
+            try:
+                with dest.open("xb") as generated:
+                    generated.write(content)
+                return str(dest)
+            except FileExistsError:
+                suffix += 1
+                dest = dest.with_name(f"{stem}_{suffix}{ext}")
     except Exception as e:
         log.warning(f"No pude guardar generado {filename}: {e}")
         return None
@@ -6310,8 +6318,10 @@ def _generar_documento_tool(tipo: str, titulo: str, contenido: str, agente: str 
         "pptx": "📊 PowerPoint listo — ábrelo en Keynote o PowerPoint",
         "xlsx": "📊 Excel listo — ábrelo en Numbers o Excel",
     }
-    _queue_file(data, fname, captions.get(tipo, f"📄 {titulo[:60]}"))
     saved = _guardar_generado(data, fname)
+    if saved:
+        fname = Path(saved).name
+    _queue_file(data, fname, captions.get(tipo, f"📄 {titulo[:60]}"))
     extra = " · guardado en Hetzner (se sincroniza a tu Mac)" if saved else ""
     return f"✅ {tipo.upper()} generado: {fname} ({len(data):,} bytes) — entregado en este chat{extra}"
 
@@ -9205,9 +9215,10 @@ def _invocar_agente(
             # Reportes de agentes → HTML interactivo (motor único louis_html: logo
             # Kawiil, secciones colapsables, buscador y chat). Regla de Polo: HTML por defecto.
             html_bytes = _md_to_html(titulo, nombre, raw)
-            _queue_file(html_bytes, f"{fname_base}.html",
+            fname = f"{fname_base}.html"
+            saved = _guardar_generado(html_bytes, fname)
+            _queue_file(html_bytes, Path(saved).name if saved else fname,
                         f"🌐 {titulo[:60]} — HTML interactivo (ábrelo en el navegador)")
-            _guardar_generado(html_bytes, f"{fname_base}.html")
             ext_msg = "HTML interactivo"
             preview = raw[:600].strip()
             return (

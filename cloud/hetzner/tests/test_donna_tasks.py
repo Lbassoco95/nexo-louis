@@ -1,3 +1,4 @@
+import datetime as dt
 import importlib
 import json
 import subprocess
@@ -451,6 +452,26 @@ def test_telegram_legal_topic_generates_provenance_only_for_resolved_tasks(tasks
         assert f"#{task_id} · {title}" in body
         assert f"origen: acta de prueba ({tasks.get(task_id)['source_date']})" in body
         assert "acta de prueba" in replies[0]
+
+
+def test_provenance_reports_generated_in_same_minute_do_not_overwrite(tmp_path, monkeypatch):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(dt, "datetime", FixedDatetime)
+    monkeypatch.setattr(core, "GENERATED_DIR", tmp_path)
+    monkeypatch.setattr(core, "_generar_pdf", lambda _title, body, _agent: body.encode())
+    queued = []
+    monkeypatch.setattr(core, "_queue_file", lambda data, name, _cap: queued.append((name, data)))
+
+    for report in ("#1 · Primer pendiente", "#2 · Segundo pendiente", "#1 · Primer pendiente"):
+        _, route = core.generar_documento_directo("", "", [], "Hazme un PDF", provenance_report=report)
+        assert route == "doc-pdf"
+
+    assert len({name for name, _ in queued}) == 3
+    assert {path.name: path.read_bytes() for path in tmp_path.glob("*/*.pdf")} == dict(queued)
 
 
 @pytest.mark.parametrize("message", [
