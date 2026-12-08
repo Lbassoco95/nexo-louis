@@ -217,6 +217,23 @@ def test_telegram_pdf_is_not_inferred_as_provenance_after_list(tasks, tmp_path, 
     assert documents == [text]
 
 
+@pytest.mark.parametrize("verb", ["salió", "viene"])
+def test_telegram_provenance_wins_over_document_keywords(tasks, tmp_path, monkeypatch, verb):
+    bridge = importlib.import_module("telegram-bridge")
+    history_file = tmp_path / "telegram-history.jsonl"
+    monkeypatch.setattr(bridge, "HISTORY_FILE", history_file)
+    replies = []
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda _token, _chat, text, **_: replies.append(text))
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "generar_documento_directo", lambda *_: pytest.fail("era una consulta de origen"))
+    tasks.add("Preparar el informe", "pendiente", "chat de prueba")
+    core.append_history(history_file, "user", "Mis pendientes")
+    text = f"¿De dónde {verb} lo de preparar el informe?"
+    assert core.needs_doc_sonnet(text)
+    bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
+    assert "chat de prueba" in replies[-1]
+
+
 @pytest.mark.parametrize("message", ["/haiku dime cómo organizarme", "Dame un reporte de avance"])
 def test_anthropic_401_falls_back_without_raw_error(tasks, monkeypatch, message):
     def rejected(*args, **kwargs):
