@@ -8626,19 +8626,12 @@ def _steward_fechas_pasadas(texto: str, today) -> list:
 
 
 def _steward_checkbox_key(line):
-    return re.sub(r"^(-\s*\[)(?:\s*|[xX])(\])", r"\1 \2", line.strip())
+    return re.sub(r"^(\s*-\s*\[)(?:\s*|[xX])(\])", r"\1 \2", line)
 
 
-def _steward_open_items(today) -> list:
-    path = SPACE / "AGENDA.md"
-    if not path.exists():
-        return []
+def _steward_open_items(today, lines) -> list:
     items = []
-    occurrences = {}
-    for line in path.read_text().splitlines():
-        key = _steward_checkbox_key(line)
-        occurrence = occurrences.get(key, 0)
-        occurrences[key] = occurrence + 1
+    for index, line in enumerate(lines):
         if not _STEWARD_OPEN_RE.match(line):
             continue
         m = _STEWARD_AGE_RE.search(line)
@@ -8650,7 +8643,7 @@ def _steward_open_items(today) -> list:
                 pass
         texto = _STEWARD_AGE_RE.sub("", _STEWARD_OPEN_RE.sub("", line)).replace("**", "")
         texto = re.sub(r"\s*·\s*$", "", texto.strip()).strip()
-        items.append({"line": line.strip(), "occurrence": occurrence, "texto": texto, "edad": edad,
+        items.append({"line": line, "index": index, "texto": texto, "edad": edad,
                       "pasadas": _steward_fechas_pasadas(texto, today),
                       "regulatorio": bool(REGULATORY_RE.search(texto))})
     items.sort(key=lambda it: -(it["edad"] if it["edad"] is not None else -1))
@@ -8717,7 +8710,9 @@ def run_agenda_steward(force: bool = False) -> str:
         return "(steward ya corrió hoy)"
 
     sellados = _steward_stamp_undated(today_s)
-    items = _steward_open_items(today)
+    agenda = SPACE / "AGENDA.md"
+    lines = agenda.read_text().splitlines() if agenda.exists() else []
+    items = _steward_open_items(today, lines)
     if not items:
         _steward_save_state({"date": today_s, "items": {}, "sugeridos": []})
         return "(steward: AGENDA sin pendientes abiertos)"
@@ -8777,7 +8772,8 @@ def run_agenda_steward(force: bool = False) -> str:
     _steward_save_state({
         "date": today_s,
         "items": {str(i): it["line"] for i, it in enumerate(items, 1)},
-        "occurrences": {str(i): it["occurrence"] for i, it in enumerate(items, 1)},
+        "indices": {str(i): it["index"] for i, it in enumerate(items, 1)},
+        "snapshot": [_steward_checkbox_key(line) for line in lines],
         "sugeridos": sugeridos,
     })
 
@@ -8837,24 +8833,22 @@ def aplicar_cierres_steward(seleccion: str) -> str:
         return "AGENDA.md no existe."
     actuales = path.read_text().splitlines()
 
-    positions = {}
-    for index, line in enumerate(actuales):
-        positions.setdefault(_steward_checkbox_key(line), []).append(index)
-    saved_occurrences = estado.get("occurrences", {})
-    occurrences = {}
-    ranks = {}
+    snapshot = estado.get("snapshot")
+    current = [_steward_checkbox_key(line) for line in actuales]
+    indices = estado.get("indices", {})
     moving = {}
-    for number, line in sorted(items.items(), key=lambda item: int(item[0])):
-        line = _steward_checkbox_key(line)
-        ordinal = occurrences.get(line, 0)
-        occurrences[line] = ordinal + 1
-        occurrence = saved_occurrences.get(number, ordinal)
-        ranks[number] = line, occurrence
-        matches = positions.get(line, [])
-        if number in seleccionados and occurrence < len(matches):
-            index = matches[occurrence]
-            if _STEWARD_OPEN_RE.match(actuales[index]):
-                moving[index] = number
+    for number in seleccionados:
+        key = _steward_checkbox_key(items[number])
+        index = indices.get(number)
+        if snapshot != current or index is None:
+            previous = snapshot if snapshot is not None else [_steward_checkbox_key(line) for line in items.values()]
+            if previous.count(key) != 1 or current.count(key) > 1:
+                return "La propuesta ya no identifica una sola casilla; vuelve a generar el seguimiento antes de cerrar."
+            if key not in current:
+                continue
+            index = current.index(key)
+        if current[index] == key and _STEWARD_OPEN_RE.match(actuales[index]):
+            moving[index] = number
     quedan = [line for i, line in enumerate(actuales) if i not in moving]
     movidos = [actuales[i].strip() for i in sorted(moving)]
     if not movidos:
@@ -8872,11 +8866,11 @@ def aplicar_cierres_steward(seleccion: str) -> str:
             registry.update(task["id"], status="hecho")
     # Lo ya aplicado no se vuelve a ofrecer.
     estado["items"] = {k: v for k, v in items.items() if k not in moving.values()}
-    removed = [ranks[number] for number in moving.values()]
-    estado["occurrences"] = {
-        k: ranks[k][1] - sum(key == ranks[k][0] and ordinal < ranks[k][1] for key, ordinal in removed)
-        for k in estado["items"]
-    }
+    if snapshot == current:
+        estado["snapshot"] = [_steward_checkbox_key(line) for line in quedan]
+        estado["indices"] = {
+            k: indices[k] - sum(index < indices[k] for index in moving) for k in estado["items"]
+        }
     estado["sugeridos"] = [n for n in estado.get("sugeridos", []) if str(n) in estado["items"]]
     _steward_save_state(estado)
     return (f"✅ Archivé {len(movidos)} pendiente(s) en {STEWARD_ARCHIVO} (AGENDA respaldada). "

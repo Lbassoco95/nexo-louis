@@ -129,9 +129,7 @@ def test_steward_archives_only_selected_checkbox_with_duplicate_title(tasks, tmp
     second = f"- [ ] Confirmar oficio · [capturado {second_date}]"
     agenda.write_text(f"{first}\n{second}\n")
     tasks.import_agenda(agenda)
-    state = {"items": {"1": first, "2": second}, "sugeridos": [1, 2]}
-    monkeypatch.setattr(core, "_steward_load_state", lambda: state)
-    monkeypatch.setattr(core, "_steward_save_state", lambda _state: None)
+    _generate_steward_proposal(monkeypatch)
     assert "Archivé 1" in core.aplicar_cierres_steward("2")
     assert agenda.read_text() == f"{first}\n"
     assert tasks.get(1)["status"] == "por verificar"
@@ -143,17 +141,15 @@ def test_steward_archives_only_selected_checkbox_with_duplicate_title(tasks, tmp
 @pytest.mark.parametrize("mark", [" ", "  "])
 def test_steward_duplicate_keeps_its_proposal_number_after_first_closes_by_id(tasks, tmp_path, monkeypatch, mark):
     agenda = tmp_path / "AGENDA.md"
-    line = f"- [{mark}] Confirmar oficio"
+    line = f"- [{mark}] Confirmar oficio · [capturado 2026-12-01]"
     agenda.write_text(f"{line}\n{line}\n")
     tasks.import_agenda(agenda)
-    state = {"items": {"1": line, "2": line}, "sugeridos": [1, 2]}
-    monkeypatch.setattr(core, "_steward_load_state", lambda: state)
-    monkeypatch.setattr(core, "_steward_save_state", lambda _state: None)
+    _generate_steward_proposal(monkeypatch)
     core.call_llm("", "", [], "cierra #1")
     assert "ya no están" in core.aplicar_cierres_steward("1")
     assert tasks.get(2)["status"] == "por verificar"
     assert "Archivé 1" in core.aplicar_cierres_steward("2")
-    assert agenda.read_text() == "- [x] Confirmar oficio\n"
+    assert agenda.read_text() == "- [x] Confirmar oficio · [capturado 2026-12-01]\n"
     assert tasks.get(2)["status"] == "hecho"
 
 
@@ -161,14 +157,31 @@ def test_steward_occurrences_include_duplicates_closed_before_proposal(tasks, tm
     agenda = tmp_path / "AGENDA.md"
     agenda.write_text("- [x] Confirmar oficio\n- [ ] Confirmar oficio\n")
     tasks.import_agenda(agenda)
+    _generate_steward_proposal(monkeypatch)
+    assert "Archivé 1" in core.aplicar_cierres_steward("1")
+    assert agenda.read_text() == "- [x] Confirmar oficio\n"
+    assert tasks.get(2)["status"] == "hecho"
+
+
+def _generate_steward_proposal(monkeypatch):
     monkeypatch.setattr(core, "call_haiku", lambda *_args, **_kwargs: "{}")
     state = {}
     monkeypatch.setattr(core, "_steward_load_state", lambda: state)
     monkeypatch.setattr(core, "_steward_save_state", lambda value: state.update(value))
     core.run_agenda_steward(force=True)
-    assert "Archivé 1" in core.aplicar_cierres_steward("1")
-    assert agenda.read_text() == "- [x] Confirmar oficio\n"
-    assert tasks.get(2)["status"] == "hecho"
+
+
+def test_steward_refuses_ambiguous_duplicate_after_closed_line_is_renamed(tasks, tmp_path, monkeypatch):
+    agenda = tmp_path / "AGENDA.md"
+    agenda.write_text("- [ ] Confirmar informe · [capturado 2026-12-01]\n" * 3)
+    tasks.import_agenda(agenda)
+    _generate_steward_proposal(monkeypatch)
+    core.call_llm("", "", [], "cierra #1")
+    core.call_llm("", "", [], "actualiza #1: título: Informe renombrado")
+    before = agenda.read_text()
+    assert "vuelve a generar" in core.aplicar_cierres_steward("2")
+    assert agenda.read_text() == before
+    assert [tasks.get(i)["status"] for i in (2, 3)] == ["por verificar", "por verificar"]
 
 
 @pytest.mark.parametrize("text,title", [
