@@ -140,6 +140,37 @@ def test_steward_archives_only_selected_checkbox_with_duplicate_title(tasks, tmp
     assert tasks.get(1)["status"] == "hecho"
 
 
+@pytest.mark.parametrize("mark", [" ", "  "])
+def test_steward_duplicate_keeps_its_proposal_number_after_first_closes_by_id(tasks, tmp_path, monkeypatch, mark):
+    agenda = tmp_path / "AGENDA.md"
+    line = f"- [{mark}] Confirmar oficio"
+    agenda.write_text(f"{line}\n{line}\n")
+    tasks.import_agenda(agenda)
+    state = {"items": {"1": line, "2": line}, "sugeridos": [1, 2]}
+    monkeypatch.setattr(core, "_steward_load_state", lambda: state)
+    monkeypatch.setattr(core, "_steward_save_state", lambda _state: None)
+    core.call_llm("", "", [], "cierra #1")
+    assert "ya no están" in core.aplicar_cierres_steward("1")
+    assert tasks.get(2)["status"] == "por verificar"
+    assert "Archivé 1" in core.aplicar_cierres_steward("2")
+    assert agenda.read_text() == "- [x] Confirmar oficio\n"
+    assert tasks.get(2)["status"] == "hecho"
+
+
+def test_steward_occurrences_include_duplicates_closed_before_proposal(tasks, tmp_path, monkeypatch):
+    agenda = tmp_path / "AGENDA.md"
+    agenda.write_text("- [x] Confirmar oficio\n- [ ] Confirmar oficio\n")
+    tasks.import_agenda(agenda)
+    monkeypatch.setattr(core, "call_haiku", lambda *_args, **_kwargs: "{}")
+    state = {}
+    monkeypatch.setattr(core, "_steward_load_state", lambda: state)
+    monkeypatch.setattr(core, "_steward_save_state", lambda value: state.update(value))
+    core.run_agenda_steward(force=True)
+    assert "Archivé 1" in core.aplicar_cierres_steward("1")
+    assert agenda.read_text() == "- [x] Confirmar oficio\n"
+    assert tasks.get(2)["status"] == "hecho"
+
+
 @pytest.mark.parametrize("text,title", [
     ("Pendiente: generar PDF", "generar PDF"),
     ("Seguimiento: preparar informe", "preparar informe"),
