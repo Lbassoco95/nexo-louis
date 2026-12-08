@@ -1,6 +1,7 @@
 """Bandeja de notificaciones de la app: almacén, botones de confirmación y su seguridad."""
 import os, sys, json, time, tempfile, subprocess, unittest
 from pathlib import Path
+from unittest.mock import patch
 os.environ["TZ"] = "America/Mexico_City"
 time.tzset()
 SERVICES = os.path.join(os.path.dirname(__file__), "..", "services")
@@ -100,7 +101,10 @@ class Acciones(unittest.TestCase):
         P.INBOX_FILE.unlink(missing_ok=True)
         self.hoy = g._fecha_cdmx(int(time.time()))
         self.calls = []
-        core.aplicar_cierres_steward = lambda sel: self.calls.append(sel) or "Cerré 2 pendientes."
+        stub = patch.object(core, "aplicar_cierres_steward_resultado",
+                            lambda sel: self.calls.append(sel) or (True, "Cerré 2 pendientes."))
+        stub.start()
+        self.addCleanup(stub.stop)
         core.aplicar_altas_seguimiento = lambda sel: self.calls.append(sel) or "Agregué 3 altas."
         core._steward_load_state = lambda: {"date": self.hoy}
         self.rec = P.inbox_add("Seguimiento", "x", actions=P.actions_for(STEWARD))
@@ -119,6 +123,18 @@ class Acciones(unittest.TestCase):
         code, out = g._run_notif_action(self.rec["id"], "steward_cerrar_sugeridos")
         self.assertEqual(code, 409); self.assertEqual(self.calls, [])
         self.assertNotIn("steward_cerrar_sugeridos", P.inbox_get(self.rec["id"])["done"])
+
+    def test_rechazo_del_steward_conserva_la_accion_y_muestra_el_motivo(self):
+        action = "steward_cerrar_sugeridos"
+        reason = "La propuesta ya no identifica una sola casilla."
+        with patch.object(core, "aplicar_cierres_steward_resultado", return_value=(False, reason)):
+            code, out = g._run_notif_action(self.rec["id"], action)
+        self.assertEqual((code, out), (409, {"error": reason}))
+        rec = P.inbox_get(self.rec["id"])
+        self.assertIn(action, [a["id"] for a in rec["actions"]])
+        self.assertNotIn(action, rec["done"])
+        code, out = g._run_notif_action(self.rec["id"], action)
+        self.assertEqual((code, out["result"]), (200, "Cerré 2 pendientes."))
 
     def test_solo_acciones_que_el_aviso_ofrece(self):
         self.assertEqual(g._run_notif_action(self.rec["id"], "altas_todas")[0], 400)     # existe pero no la ofrece

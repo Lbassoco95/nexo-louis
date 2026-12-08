@@ -293,8 +293,8 @@ def _estado_altas_fecha() -> str:
 
 
 _ACTIONS = {
-    "steward_cerrar_sugeridos": (lambda: core.aplicar_cierres_steward("todos los sugeridos"), _estado_steward_fecha),
-    "altas_todas": (lambda: core.aplicar_altas_seguimiento("todas"), _estado_altas_fecha),
+    "steward_cerrar_sugeridos": (lambda: core.aplicar_cierres_steward_resultado("todos los sugeridos"), _estado_steward_fecha),
+    "altas_todas": (lambda: (True, core.aplicar_altas_seguimiento("todas")), _estado_altas_fecha),
 }
 
 
@@ -311,7 +311,9 @@ def _run_notif_action(nid: str, action_id: str):
     fn, fecha_estado = _ACTIONS[action_id]
     if fecha_estado() != _fecha_cdmx(rec["ts"]):
         return 409, {"error": "Esta propuesta ya no está vigente (hay una más reciente). Pídele a la asistente que la repita."}
-    result = str(fn())
+    applied, result = fn()
+    if not applied:
+        return 409, {"error": result}
     louis_push.inbox_set_done(nid, action_id, result)
     return 200, {"ok": True, "result": result}
 

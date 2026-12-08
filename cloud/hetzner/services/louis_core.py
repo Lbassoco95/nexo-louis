@@ -8815,23 +8815,27 @@ def run_agenda_steward(force: bool = False) -> str:
 
 
 def aplicar_cierres_steward(seleccion: str) -> str:
+    return aplicar_cierres_steward_resultado(seleccion)[1]
+
+
+def aplicar_cierres_steward_resultado(seleccion: str) -> tuple[bool, str]:
     """Aplica la propuesta del steward tras el OK de Polo. `seleccion` = «todos los
     sugeridos» o números («3, 5 y 7»). Mueve los pendientes a AGENDA-ARCHIVO.md
     (con respaldo de AGENDA.md) en vez de borrarlos."""
     estado = _steward_load_state()
     items = estado.get("items") or {}
     if not items:
-        return "No tengo una propuesta de cierre vigente. Se genera cada mañana en el seguimiento diario."
+        return False, "No tengo una propuesta de cierre vigente. Se genera cada mañana en el seguimiento diario."
     if re.search(r"(?i)sugeridos", seleccion):
         nums = [str(n) for n in estado.get("sugeridos", [])]
     else:
         nums = re.findall(r"\d+", seleccion)
     seleccionados = set(nums).intersection(items)
     if not seleccionados:
-        return "Ninguno de esos números está en la propuesta de hoy."
+        return False, "Ninguno de esos números está en la propuesta de hoy."
     path = SPACE / "AGENDA.md"
     if not path.exists():
-        return "AGENDA.md no existe."
+        return False, "AGENDA.md no existe."
     actuales = path.read_text().splitlines()
 
     snapshot = estado.get("snapshot")
@@ -8844,7 +8848,7 @@ def aplicar_cierres_steward(seleccion: str) -> str:
         if snapshot != current or index is None:
             previous = snapshot if snapshot is not None else [_steward_checkbox_key(line) for line in items.values()]
             if previous.count(key) != 1 or current.count(key) > 1:
-                return "La propuesta ya no identifica una sola casilla; vuelve a generar el seguimiento antes de cerrar."
+                return False, "La propuesta ya no identifica una sola casilla; vuelve a generar el seguimiento antes de cerrar."
             if key not in current:
                 continue
             index = current.index(key)
@@ -8853,7 +8857,7 @@ def aplicar_cierres_steward(seleccion: str) -> str:
     quedan = [line for i, line in enumerate(actuales) if i not in moving]
     movidos = [actuales[i].strip() for i in sorted(moving)]
     if not movidos:
-        return "Esos pendientes ya no están en la AGENDA (¿ya los cerraste?)."
+        return False, "Esos pendientes ya no están en la AGENDA (¿ya los cerraste?)."
     registry = _donna_registry()
     records = [_donna_legacy_record(registry, actuales, index) for index in moving]
     _steward_backup(path)
@@ -8874,7 +8878,7 @@ def aplicar_cierres_steward(seleccion: str) -> str:
         }
     estado["sugeridos"] = [n for n in estado.get("sugeridos", []) if str(n) in estado["items"]]
     _steward_save_state(estado)
-    return (f"✅ Archivé {len(movidos)} pendiente(s) en {STEWARD_ARCHIVO} (AGENDA respaldada). "
+    return True, (f"✅ Archivé {len(movidos)} pendiente(s) en {STEWARD_ARCHIVO} (AGENDA respaldada). "
             f"Quedan {sum(1 for l in quedan if _STEWARD_OPEN_RE.match(l))} abiertos.")
 
 
