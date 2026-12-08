@@ -286,8 +286,9 @@ def test_telegram_answers_provenance_and_generates_explicit_document(tasks, tmp_
     core.append_history(history_file, "user", "Mis pendientes")
     question = f"¿De dónde salió #{task_id}?" if by_id else "¿De dónde salió lo de preparar el informe?"
 
-    def generate(_key, _prompt, history, msg):
+    def generate(_key, _prompt, history, msg, *, provenance_question):
         assert msg == request_text
+        assert provenance_question == question
         assert history[-2]["content"] == question
         assert "chat de prueba" in history[-1]["content"]
         return "Documento listo", "doc"
@@ -367,8 +368,9 @@ def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_pa
     question = "¿De dónde salió esta cifra en Excel?"
     request = "Envíame un PDF con la explicación"
 
-    def generate(_key, _prompt, history, msg):
+    def generate(_key, _prompt, history, msg, *, provenance_question):
         assert history[-1] == {"role": "user", "content": question}
+        assert provenance_question == question
         documents.append((msg, core._doc_tipo_de_mensaje(msg)))
         return "Listo", "doc"
 
@@ -377,6 +379,32 @@ def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_pa
     assert not core.is_donna_task_command(text, [])
     bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
     assert documents == [(request, "pdf")]
+
+
+def test_telegram_legal_question_uses_legal_agents_but_request_selects_pdf(tasks, tmp_path, monkeypatch):
+    bridge = importlib.import_module("telegram-bridge")
+    monkeypatch.setattr(bridge, "HISTORY_FILE", tmp_path / "telegram-history.jsonl")
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "http_post_json", lambda *_a, **_kw: pytest.fail("se omitió el equipo legal"))
+    question = "¿De dónde salió el análisis del amparo en Excel?"
+    request = "Hazme un PDF"
+    formats = []
+
+    def legal(**kwargs):
+        assert question in kwargs["pregunta"]
+        assert request in kwargs["pregunta"]
+        return "# Amparo\n" + "Análisis legal. " * 30
+
+    def render(kind, *_args):
+        formats.append(kind)
+        return "OK"
+
+    monkeypatch.setattr(core, "_consejo_experto_legal", legal)
+    monkeypatch.setattr(core, "_generar_documento_tool", render)
+    message = {"chat": {"id": 1}, "text": f"{question} {request}"}
+    bridge.process_update({"message": message}, "mock-token", "1", "", "")
+    assert formats == ["pdf"]
 
 
 @pytest.mark.parametrize("message", [

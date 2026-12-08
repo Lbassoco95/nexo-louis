@@ -6331,7 +6331,7 @@ def _es_analisis_legal(msg: str) -> bool:
 
 
 def generar_documento_directo(api_key: str, system_prompt: str, history: list,
-                              user_message: str) -> tuple:
+                              user_message: str, *, provenance_question: str = "") -> tuple:
     """Flujo DIRECTO y determinístico para pedidos de documento.
 
     En vez de depender de que el modelo llame una tool (poco confiable), hace UNA
@@ -6352,10 +6352,11 @@ def generar_documento_directo(api_key: str, system_prompt: str, history: list,
     # Agentes internacionales = referencia → agente mexicano (kawiil-nelli) mexicaniza.
     # Así el doc lleva análisis riguroso + cita real (no un solo tiro genérico), y se
     # acredita al agente que lo produjo.
-    if _es_analisis_legal(user_message):
+    legal_request = f"{provenance_question}\n{user_message}" if provenance_question else user_message
+    if _es_analisis_legal(legal_request):
         ctx_txt = "\n".join(c["content"] for c in ctx_msgs[-4:]) if ctx_msgs else ""
         try:
-            analisis = _consejo_experto_legal(area="", pregunta=user_message, contexto=ctx_txt,
+            analisis = _consejo_experto_legal(area="", pregunta=legal_request, contexto=ctx_txt,
                                               incluir_referencia=False)
         except Exception as e:
             analisis = ""
