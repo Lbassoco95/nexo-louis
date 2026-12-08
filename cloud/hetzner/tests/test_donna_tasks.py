@@ -110,6 +110,24 @@ def test_pwa_checkbox_uses_exact_visible_text_without_fuzzy_registry_match(tasks
     assert tasks.get(1)["status"] == "hecho"
 
 
+@pytest.mark.parametrize("second_date", ["2026-12-01", "2026-12-02"])
+def test_steward_archives_only_selected_checkbox_with_duplicate_title(tasks, tmp_path, monkeypatch, second_date):
+    agenda = tmp_path / "AGENDA.md"
+    first = "- [ ] Confirmar oficio · [capturado 2026-12-01]"
+    second = f"- [ ] Confirmar oficio · [capturado {second_date}]"
+    agenda.write_text(f"{first}\n{second}\n")
+    tasks.import_agenda(agenda)
+    state = {"items": {"1": first, "2": second}, "sugeridos": [1, 2]}
+    monkeypatch.setattr(core, "_steward_load_state", lambda: state)
+    monkeypatch.setattr(core, "_steward_save_state", lambda _state: None)
+    assert "Archivé 1" in core.aplicar_cierres_steward("2")
+    assert agenda.read_text() == f"{first}\n"
+    assert tasks.get(1)["status"] == "por verificar"
+    assert tasks.get(2)["status"] == "hecho"
+    assert "Archivé 1" in core.aplicar_cierres_steward("1")
+    assert tasks.get(1)["status"] == "hecho"
+
+
 @pytest.mark.parametrize("message", ["/haiku dime cómo organizarme", "Dame un reporte de avance"])
 def test_anthropic_401_falls_back_without_raw_error(tasks, monkeypatch, message):
     def rejected(*args, **kwargs):

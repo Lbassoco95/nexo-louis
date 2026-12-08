@@ -2568,19 +2568,27 @@ def _donna_listing(registry, *, features=False, today=None, days=None):
             + (f"\nMostré {len(shown)} de {len(rows)}." if len(rows) > len(shown) else ""))
 
 
-def _donna_legacy_record(registry, line, line_number):
+def _donna_open_legacy_identity(line):
     match = donna_tasks.CHECKBOX.match(line)
-    if not match:
+    if not match or match[1] != " ":
         return None
     body = match[2]
-    title = donna_tasks.legacy_title(body)
     captured = donna_tasks.CAPTURE_DATE.search(body)
-    source_date = captured[1] if captured else None
-    candidates = [task for task in registry.list() if task["legacy_key"]
-                  and task["title"] == title and task["source_date"] == source_date]
-    if source_date and len(candidates) == 1:
-        return candidates[0]
-    return next((task for task in candidates if task["source"] == f"AGENDA.md:{line_number} (al importar)"), None)
+    return donna_tasks.legacy_title(body), captured[1] if captured else None
+
+
+def _donna_legacy_record(registry, lines, index):
+    identity = _donna_open_legacy_identity(lines[index])
+    if identity is None:
+        return None
+    positions = [i for i, line in enumerate(lines) if _donna_open_legacy_identity(line) == identity]
+    candidates = sorted(
+        (task for task in registry.list() if task["legacy_key"] and (task["title"], task["source_date"]) == identity),
+        key=lambda task: task["id"],
+    )
+    if len(candidates) == len(positions):
+        return candidates[positions.index(index)]
+    return None
 
 
 def close_app_agenda_item(text):
@@ -2597,7 +2605,7 @@ def close_app_agenda_item(text):
         return None
     index = matches[0]
     registry = _donna_registry()
-    task = _donna_legacy_record(registry, lines[index], index + 1)
+    task = _donna_legacy_record(registry, lines, index)
     lines[index] = re.sub(r"\[ \]", "[x]", lines[index], count=1)
     path.write_text("".join(lines))
     if task:
@@ -8796,32 +8804,42 @@ def aplicar_cierres_steward(seleccion: str) -> str:
         nums = [str(n) for n in estado.get("sugeridos", [])]
     else:
         nums = re.findall(r"\d+", seleccion)
-    lineas = [items[n] for n in nums if n in items]
-    if not lineas:
+    seleccionados = set(nums).intersection(items)
+    if not seleccionados:
         return "Ninguno de esos números está en la propuesta de hoy."
     path = SPACE / "AGENDA.md"
     if not path.exists():
         return "AGENDA.md no existe."
     actuales = path.read_text().splitlines()
-    quitar = {l.strip() for l in lineas}
-    quedan = [l for l in actuales if l.strip() not in quitar]
-    movidos = [l.strip() for l in actuales if l.strip() in quitar]
+    positions = {}
+    for index, line in enumerate(actuales):
+        positions.setdefault(line.strip(), []).append(index)
+    occurrences = {}
+    moving = {}
+    for number, line in sorted(items.items(), key=lambda item: int(item[0])):
+        line = line.strip()
+        occurrence = occurrences.get(line, 0)
+        occurrences[line] = occurrence + 1
+        matches = positions.get(line, [])
+        if number in seleccionados and occurrence < len(matches):
+            moving[matches[occurrence]] = number
+    quedan = [line for i, line in enumerate(actuales) if i not in moving]
+    movidos = [actuales[i].strip() for i in sorted(moving)]
     if not movidos:
         return "Esos pendientes ya no están en la AGENDA (¿ya los cerraste?)."
+    registry = _donna_registry()
+    records = [_donna_legacy_record(registry, actuales, index) for index in moving]
     _steward_backup(path)
     path.write_text("\n".join(quedan) + "\n")
     fecha = datetime.now(TZ_CDMX).strftime("%Y-%m-%d")
     with (SPACE / STEWARD_ARCHIVO).open("a") as f:
         for l in movidos:
             f.write(_STEWARD_OPEN_RE.sub("- [x] ", l) + f"  · [archivado {fecha}]\n")
-    registry = _donna_registry()
-    archived_titles = {donna_tasks.legacy_title(donna_tasks.CHECKBOX.match(line)[2])
-                       for line in movidos if donna_tasks.CHECKBOX.match(line)}
-    for task in registry.list():
-        if task["legacy_key"] and task["title"] in archived_titles:
+    for task in records:
+        if task:
             registry.update(task["id"], status="hecho")
     # Lo ya aplicado no se vuelve a ofrecer.
-    estado["items"] = {k: v for k, v in items.items() if v.strip() not in quitar}
+    estado["items"] = {k: v for k, v in items.items() if k not in moving.values()}
     estado["sugeridos"] = [n for n in estado.get("sugeridos", []) if str(n) in estado["items"]]
     _steward_save_state(estado)
     return (f"✅ Archivé {len(movidos)} pendiente(s) en {STEWARD_ARCHIVO} (AGENDA respaldada). "
