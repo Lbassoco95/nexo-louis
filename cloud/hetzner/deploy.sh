@@ -227,7 +227,8 @@ systemctl daemon-reload
 
 # Telegram: arranca si el script existe y hay credencial
 if [[ -f /opt/openclaw/scripts/telegram-bridge.py ]]; then
-  systemctl enable --now telegram-bridge
+  systemctl enable telegram-bridge
+  systemctl restart telegram-bridge
   ok "telegram-bridge activo"
 else
   warn "telegram-bridge unit registrado pero NO arrancado (falta el seed)"
@@ -237,7 +238,8 @@ fi
 # Slack: arranca si el script existe y hay slack.env con tokens
 if [[ -f /opt/openclaw/scripts/slack-bridge.py ]]; then
   if [[ -f /opt/openclaw/credentials/slack.env ]] && grep -qE 'SLACK_BOT_TOKEN="?xoxb' /opt/openclaw/credentials/slack.env 2>/dev/null; then
-    systemctl enable --now slack-bridge
+    systemctl enable slack-bridge
+    systemctl restart slack-bridge
     ok "slack-bridge activo"
   else
     warn "slack-bridge.py presente pero falta /opt/openclaw/credentials/slack.env con SLACK_BOT_TOKEN/SLACK_APP_TOKEN"
@@ -250,7 +252,8 @@ fi
 # Gateway HTTP de Louis — la cara de louis.kawiil.mx (Caddy → 127.0.0.1:3000).
 # Reemplaza al binario oficial de OpenClaw (openclaw.ai responde 403).
 if [[ -f /opt/openclaw/scripts/openclaw_gateway.py ]]; then
-  systemctl enable --now openclaw-gateway
+  systemctl enable openclaw-gateway
+  systemctl restart openclaw-gateway
   if systemctl is-active --quiet openclaw-gateway; then
     ok "openclaw-gateway activo (louis.kawiil.mx → :${OPENCLAW_PORT:-3000})"
   else
@@ -266,7 +269,8 @@ fi
 
 # Scheduler — motor de tareas repetitivas (recordatorios recurrentes + briefing matutino).
 if [[ -f /opt/openclaw/scripts/scheduler.py ]]; then
-  systemctl enable --now scheduler
+  systemctl enable scheduler
+  systemctl restart scheduler
   if systemctl is-active --quiet scheduler; then
     ok "scheduler activo (tareas repetitivas + briefing)"
   else
