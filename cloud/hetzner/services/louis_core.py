@@ -1208,6 +1208,10 @@ _DEADLINE_RE = re.compile(
     r"\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[áa]bado|domingo)\b)")
 
 
+def _agenda_deadline_label(checkbox_body):
+    return checkbox_body.replace("**", "").strip().strip("*").strip()
+
+
 def _extract_deadlines(agenda_text: str, max_items: int = 12) -> list[str]:
     """Pendientes abiertos '- [ ]' con señal de fecha/hora/vencimiento, ordenados por
     urgencia: vence-hoy/urgente primero, luego los que traen hora, luego el resto."""
@@ -1218,7 +1222,7 @@ def _extract_deadlines(agenda_text: str, max_items: int = 12) -> list[str]:
         if not _DEADLINE_RE.search(line):
             continue
         clean = re.sub(r"^\s*-\s*\[\s*\]\s*", "", line).strip()
-        clean = clean.replace("**", "").strip().strip("*").strip()  # quita negritas markdown
+        clean = _agenda_deadline_label(clean)
         low = clean.lower()
         if "vence hoy" in low or "vence el día de hoy" in low or "urgente" in low or re.search(r"\bhoy\b", low):
             urgentes.append(clean)
@@ -2562,6 +2566,43 @@ def _donna_listing(registry, *, features=False, today=None, days=None):
         return f"{heading}: no hay registros abiertos para esta consulta."
     return (f"{heading}:\n" + "\n".join(f"• {donna_tasks.describe(row)}" for row in shown)
             + (f"\nMostré {len(shown)} de {len(rows)}." if len(rows) > len(shown) else ""))
+
+
+def _donna_legacy_record(registry, line, line_number):
+    match = donna_tasks.CHECKBOX.match(line)
+    if not match:
+        return None
+    body = match[2]
+    title = donna_tasks.legacy_title(body)
+    captured = donna_tasks.CAPTURE_DATE.search(body)
+    source_date = captured[1] if captured else None
+    candidates = [task for task in registry.list() if task["legacy_key"]
+                  and task["title"] == title and task["source_date"] == source_date]
+    if source_date and len(candidates) == 1:
+        return candidates[0]
+    return next((task for task in candidates if task["source"] == f"AGENDA.md:{line_number} (al importar)"), None)
+
+
+def close_app_agenda_item(text):
+    path = SPACE / "AGENDA.md"
+    if not path.exists():
+        return None
+    lines = path.read_text().splitlines(keepends=True)
+    matches = []
+    for i, line in enumerate(lines):
+        checkbox = donna_tasks.CHECKBOX.match(line)
+        if checkbox and checkbox[1] == " " and _agenda_deadline_label(checkbox[2]) == text:
+            matches.append(i)
+    if len(matches) != 1:
+        return None
+    index = matches[0]
+    registry = _donna_registry()
+    task = _donna_legacy_record(registry, lines[index], index + 1)
+    lines[index] = re.sub(r"\[ \]", "[x]", lines[index], count=1)
+    path.write_text("".join(lines))
+    if task:
+        registry.update(task["id"], status="hecho")
+    return f"OK cerré: {text}"
 
 
 def _donna_legacy_edit(task, *, title=None, closed=None):

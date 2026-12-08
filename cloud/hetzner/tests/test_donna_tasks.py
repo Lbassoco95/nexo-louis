@@ -94,6 +94,22 @@ def test_pwa_legacy_close_hook_updates_record_and_checkbox(tasks, tmp_path, monk
     assert tasks.get(task_id)["status"] == "hecho"
 
 
+def test_pwa_checkbox_uses_exact_visible_text_without_fuzzy_registry_match(tasks, tmp_path):
+    agenda = tmp_path / "AGENDA.md"
+    agenda.write_text("- [ ] **Urgente** cerrar cliente norte\n")
+    tasks.import_agenda(agenda)
+    with agenda.open("a") as file:
+        file.write("- [ ] **Urgente** cerrar cliente sur\n")
+    label = core.build_app_hoy()["urgentes"][1]["texto"]
+    assert core.close_app_agenda_item(label) == "OK cerré: Urgente cerrar cliente sur"
+    assert agenda.read_text().splitlines() == [
+        "- [ ] **Urgente** cerrar cliente norte", "- [x] **Urgente** cerrar cliente sur",
+    ]
+    assert tasks.get(1)["status"] == "por verificar"
+    assert core.close_app_agenda_item("Urgente cerrar cliente norte")
+    assert tasks.get(1)["status"] == "hecho"
+
+
 @pytest.mark.parametrize("message", ["/haiku dime cómo organizarme", "Dame un reporte de avance"])
 def test_anthropic_401_falls_back_without_raw_error(tasks, monkeypatch, message):
     def rejected(*args, **kwargs):

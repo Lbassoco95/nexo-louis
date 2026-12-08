@@ -1191,14 +1191,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "no encontrado"})
             return
 
-        # App móvil: marcar un pendiente de la AGENDA como hecho (misma tool que usa Louis).
+        # App móvil: cerrar exactamente la casilla de la AGENDA que se seleccionó.
         if self.path == "/v1/app/agenda/hecho":
             texto = str(body.get("texto", "")).strip()
             if not texto:
                 self._send_json(400, {"error": "texto requerido"})
                 return
             try:
-                self._send_json(200, {"ok": True, "result": core.execute_tool("completar_pendiente", {"texto": texto})})
+                result = core.close_app_agenda_item(texto)
+                if result is None:
+                    self._send_json(409, {"error": "El pendiente cambió o coincide con varias casillas; actualiza la agenda."})
+                else:
+                    self._send_json(200, {"ok": True, "result": result})
             except Exception as e:
                 log.exception("completar_pendiente falló")
                 self._send_json(500, {"error": str(e)[:200]})
