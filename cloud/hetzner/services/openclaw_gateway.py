@@ -236,7 +236,7 @@ def _hist_append(role: str, content: str):
 def _chat_worker(rid: str, user_msg: str, history: list):
     res = _RESULTS[rid]
     try:
-        api_key = core.load_anthropic_key()
+        api_key = core.load_chat_anthropic_key()
         sys_prompt = core.load_system_prompt(channel="api")
         # Mismo orden que telegram-bridge: el mensaje entra al historial ANTES de call_llm.
         _hist_append("user", user_msg)
@@ -1231,7 +1231,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             try:
-                api_key = core.load_anthropic_key()
+                api_key = core.load_chat_anthropic_key()
                 sys_prompt = core.load_system_prompt(channel="api")
                 # Mensaje crudo: call_llm maneja prefijos (/sonnet, /oss…) y los limpia internamente.
                 response, model_used = core.call_llm(api_key, sys_prompt, history, user_msg)

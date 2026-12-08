@@ -21,6 +21,8 @@ class T(unittest.TestCase):
 
     def test_la_app_pasa_historial_y_no_dispara_briefing(self):
         seen = {}
+        self.addCleanup(setattr, core, "call_llm", core.call_llm)
+        self.addCleanup(setattr, core, "load_anthropic_key", core.load_anthropic_key)
 
         def fake(api_key, sys_prompt, history, user_msg, history_file=None):
             seen.update(hf=history_file, first=core.is_first_conversation_today(history_file), sys=sys_prompt)
@@ -49,6 +51,14 @@ class T(unittest.TestCase):
 class FallbackTest(unittest.TestCase):
     """Si DeepSeek falla, «¿Ya estás ahí?» NO debe recibir el briefing completo."""
     def setUp(self):
+        for name in ("call_llm", "load_anthropic_key", "build_operational_snapshot", "call_deepseek",
+                     "should_deterministic_operational_response", "try_deterministic_reminder",
+                     "try_deterministic_memory_write", "try_deterministic_task_capture",
+                     "try_deterministic_coach_capture", "call_haiku", "STATE_DIR"):
+            self.addCleanup(setattr, core, name, getattr(core, name))
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        core.STATE_DIR = Path(self._temp.name)
         core.call_llm = REAL_CALL_LLM
         core.load_anthropic_key = lambda: "k"
         core.build_operational_snapshot = lambda compact=True: "SNAPSHOT con pendientes"
@@ -76,11 +86,13 @@ class FallbackTest(unittest.TestCase):
         self.assertIn("no respondió", resp)
         self.assertNotIn("VENCE", resp)
 
-    def test_si_pidio_pendientes_el_briefing_si_sirve(self):
+    def test_si_pidio_pendientes_responde_del_registro_sin_modelo(self):
         def boom(*a, **k): raise RuntimeError("sin créditos")
         core.call_haiku = boom
         resp, model = self._call("Resumen de mis pendientes")
-        self.assertEqual(model, "deepseek-fallback")
+        self.assertEqual(model, "pendientes")
+        self.assertIn("no hay registros", resp)
+        self.assertNotIn("SNAPSHOT", resp)
 
 
 if __name__ == "__main__":

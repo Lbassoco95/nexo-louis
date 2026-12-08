@@ -34,7 +34,7 @@ fail() { printf "\033[1;31m✗ %s\033[0m\n" "$*" >&2; exit 1; }
 
 # Pre-flight
 [[ -d "$SERVICES" ]] || fail "No encontré $SERVICES"
-for f in louis_core.py telegram-bridge.py slack-bridge.py m365.py scheduler.py self_update.py openclaw_gateway.py browser_runner.py slack-bridge.service telegram-bridge.service scheduler.service openclaw-gateway.service; do
+for f in louis_core.py donna_tasks.py telegram-bridge.py slack-bridge.py m365.py scheduler.py self_update.py openclaw_gateway.py browser_runner.py slack-bridge.service telegram-bridge.service scheduler.service openclaw-gateway.service; do
   [[ -f "$SERVICES/$f" ]] || fail "Falta $SERVICES/$f"
 done
 
@@ -57,6 +57,7 @@ log "[1/5] Subiendo .py + .service a /tmp en $HOST"
 ssh $SSH_OPTS "$REMOTE" "rm -f /tmp/louis_core.py /tmp/telegram-bridge.py /tmp/slack-bridge.py /tmp/m365.py /tmp/scheduler.py /tmp/openclaw_gateway.py /tmp/browser_runner.py /tmp/telegram-bridge.service /tmp/slack-bridge.service /tmp/scheduler.service /tmp/openclaw-gateway.service /tmp/import-legal-agents.sh /tmp/slack.env 2>/dev/null || true"
 scp $SCP_OPTS -q \
   "$SERVICES/louis_core.py" \
+  "$SERVICES/donna_tasks.py" \
   "$SERVICES/telegram-bridge.py" \
   "$SERVICES/slack-bridge.py" \
   "$SERVICES/m365.py" \
@@ -102,6 +103,7 @@ for logf in telegram-bridge.log slack-bridge.log scheduler.log openclaw-gateway.
   chown $SYSTEM_USER:$SYSTEM_USER /opt/openclaw/logs/$logf
 done
 install -m 0755 -o "$SYSTEM_USER" -g "$SYSTEM_USER" /tmp/louis_core.py       /opt/openclaw/scripts/louis_core.py
+install -m 0644 -o "$SYSTEM_USER" -g "$SYSTEM_USER" /tmp/donna_tasks.py      /opt/openclaw/scripts/donna_tasks.py
 install -m 0755 -o "$SYSTEM_USER" -g "$SYSTEM_USER" /tmp/telegram-bridge.py  /opt/openclaw/scripts/telegram-bridge.py
 install -m 0755 -o "$SYSTEM_USER" -g "$SYSTEM_USER" /tmp/slack-bridge.py     /opt/openclaw/scripts/slack-bridge.py
 install -m 0755 -o "$SYSTEM_USER" -g "$SYSTEM_USER" /tmp/m365.py             /opt/openclaw/scripts/m365/m365.py

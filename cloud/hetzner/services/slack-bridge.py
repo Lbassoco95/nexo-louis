@@ -83,7 +83,7 @@ def load_credentials():
 def main():
     log.info("=== Slack bridge v1 arrancando (Socket Mode + louis_core) ===")
     bot_token, app_token, allowed_users = load_credentials()
-    api_key = core.load_anthropic_key()
+    api_key = core.load_chat_anthropic_key()
     log.info(f"Ollama: {core.OLLAMA_BASE} ({core.OLLAMA_MODEL})  |  Claude: {core.CLAUDE_MODEL}")
     if allowed_users:
         log.info(f"Whitelist usuarios: {allowed_users}")
@@ -189,7 +189,8 @@ def main():
         system_prompt = system_prompt + ctx_hint
 
         response, model_used = core.call_llm(
-            api_key, system_prompt, history, text, history_file=HISTORY_FILE
+            api_key, system_prompt, history, text, history_file=HISTORY_FILE,
+            donna_dispatch_allowed=not thread_ts and user in allowed_users,
         )
         log.info(f"← {model_used} respondió a {user} en {channel} ({len(response)} chars)")
         core.append_history(HISTORY_FILE, "assistant", response)

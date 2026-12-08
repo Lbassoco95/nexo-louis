@@ -351,13 +351,18 @@ _AGENDA = core.SPACE / "AGENDA.md"
 
 
 def _agenda_open_items(limit=24):
-    """[(hash8, texto)] de los pendientes abiertos '- [ ]' de la AGENDA general."""
+    """Pendientes del registro y checkboxes legados aún no importados."""
+    registry = core._donna_registry()
+    tasks = registry.list()
+    out = [(f"#{task['id']}", f"#{task['id']} · {task['title']} — {task['status']}") for task in tasks[:limit]]
+    if len(out) >= limit:
+        return out
     if not _AGENDA.exists():
-        return []
-    out = []
+        return out
+    imported = {task["title"] for task in registry.list(include_closed=True) if task["legacy_key"]}
     for line in _AGENDA.read_text().splitlines():
         m = re.match(r"^\s*-\s*\[\s*\]\s+(.+)", line)
-        if m:
+        if m and core.donna_tasks.legacy_title(m.group(1)) not in imported:
             out.append((hashlib.md5(line.encode("utf-8")).hexdigest()[:8], m.group(1).strip()))
             if len(out) >= limit:
                 break
@@ -365,12 +370,20 @@ def _agenda_open_items(limit=24):
 
 
 def _agenda_mark_done(h8):
-    """Marca '- [x]' la línea cuyo md5[:8] coincide. Devuelve el texto cerrado o None."""
+    """Cierra por ID o por el hash de un botón anterior."""
+    if h8.startswith("#"):
+        result = core.execute_tool("completar_pendiente", {"texto": h8})
+        return result.removeprefix("OK cerré ") if result.startswith("OK cerré ") else None
     if not _AGENDA.exists():
         return None
     lines = _AGENDA.read_text().splitlines()
     for i, line in enumerate(lines):
         if re.match(r"^\s*-\s*\[\s*\]\s+", line) and hashlib.md5(line.encode("utf-8")).hexdigest()[:8] == h8:
+            title = core.donna_tasks.legacy_title(core.donna_tasks.CHECKBOX.match(line)[2])
+            matches = [task for task in core._donna_registry().list()
+                       if task["legacy_key"] and task["title"] == title]
+            if matches:
+                return _agenda_mark_done(f"#{matches[0]['id']}") if len(matches) == 1 else None
             lines[i] = re.sub(r"\[\s*\]", "[x]", line, count=1)
             _AGENDA.write_text("\n".join(lines) + "\n")
             return re.sub(r"^\s*-\s*\[x\]\s+", "", lines[i]).strip()
@@ -464,7 +477,7 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
 
     text = msg.get("text")
     # Comando directo (sin LLM): panel de pendientes con botones.
-    if text and text.strip().lower() in ("/agenda", "/pendientes", "pendientes", "/tareas", "/hoy"):
+    if text and text.strip().lower() in ("/agenda", "/pendientes", "/tareas", "/hoy"):
         ptxt, pmk = _agenda_panel()
         telegram_send_panel(telegram_token, chat_id, ptxt, pmk)
         return
@@ -686,7 +699,7 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
 def main():
     log.info("=== Telegram bridge v3 arrancando (louis_core + Markdown fix) ===")
     telegram_token, chat_id = load_credentials()
-    api_key = core.load_anthropic_key()
+    api_key = core.load_chat_anthropic_key()
     log.info(f"Ollama: {core.OLLAMA_BASE} ({core.OLLAMA_MODEL})  |  Claude: {core.CLAUDE_MODEL}")
     log.info("Credenciales cargadas. Entrando a long polling.")
 

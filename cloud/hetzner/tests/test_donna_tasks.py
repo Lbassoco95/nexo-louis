@@ -1,0 +1,222 @@
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from uuid import uuid4
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services"))
+
+import donna_tasks as d
+import louis_core as core
+
+
+NOW = datetime(2026, 12, 8, 18, tzinfo=timezone.utc)
+ASK = "Que onda, qué sabes de los pendientes que traemos o contexto tienes de lo que tenemos"
+EXECUTE_TOOL = core.execute_tool
+
+
+@pytest.fixture
+def tasks(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "SPACE", tmp_path)
+    monkeypatch.setattr(core, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(core, "_mark_last_route", lambda _route: None)
+    registry = d.Registry(tmp_path / "donna-tasks.sqlite3", clock=lambda: NOW)
+    monkeypatch.setattr(core, "_donna_registry", lambda: registry)
+    return registry
+
+
+def test_import_preserves_original_and_does_not_promote_journal(tasks, tmp_path):
+    agenda = tmp_path / "AGENDA.md"
+    original = ("# Agenda\n- [ ] Revisar contrato · [capturado 2026-11-03]\n"
+                "- [ ] Revisar expediente · [visto 2026-12-08]\n- [x] Enviar carta\n"
+                "- Nota sin checkbox\n")
+    agenda.write_text(original)
+    (tmp_path / "JOURNAL.md").write_text("- [ ] Hallazgo histórico")
+    assert tasks.import_agenda(agenda) == 3
+    assert tasks.import_agenda(agenda) == 0
+    dated, undated, closed = tasks.list(include_closed=True)
+    assert dated["source"] == "AGENDA.md:2 (al importar)"
+    assert dated["source_date"] == "2026-11-03"
+    assert undated["source_date"] is None
+    assert dated["status"] == "por verificar" and dated["verified_at"] is None
+    assert closed["status"] == "hecho"
+    assert agenda.read_text() == original
+
+
+def test_chat_lists_only_registry_and_explains_provenance_without_models(tasks, tmp_path, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Se llamó al modelo para una consulta determinística")
+
+    monkeypatch.setattr(core, "call_deepseek", unexpected)
+    monkeypatch.setattr(core, "call_claude", unexpected)
+    (tmp_path / "JOURNAL.md").write_text("Reporte de hallazgos — Gonzalo")
+
+    def say(message, history=None):
+        return core.call_llm("", "", history or [], message, tmp_path / "app-history.jsonl")[0]
+
+    assert "#1" in say("Pendiente: revisar contratos | proyecto: Vizum | vence: 2026-12-10")
+    assert "#1" in say("Pendiente: revisar contratos | proyecto: Vizum")
+    assert "#2" in say("Seguimiento: confirmar con Fernando | revisar: 2026-12-09")
+    assert "#3" in say("Anota esta funcionalidad: exportar tablero")
+    listing = say(ASK)
+    assert "revisar contratos" in listing and "confirmar con Fernando" in listing
+    assert "Gonzalo" not in listing and "exportar tablero" not in listing
+    assert "exportar tablero" in say("backlog") and "revisar contratos" not in say("backlog")
+    assert "no hay registros" in say("¿Qué tengo hoy?")
+    assert "revisar contratos" in say("¿Qué vence esta semana?")
+    origin = say("¿De dónde salió #1?")
+    assert "origen: chat de Donna (app)" in origin and "2026-12-08" in origin
+    assert "último cambio:" in origin and "verificación:" in origin
+    clarification = say("No entiendo de dónde traes la información ni si está actualizada", [
+        {"role": "user", "content": ASK},
+        {"role": "assistant", "content": "Reporte de hallazgos — Gonzalo"},
+    ])
+    assert "No puedo atribuir" in clarification and "Gonzalo" not in clarification
+    assert "bloqueado" in say("Actualiza #1: estado: bloqueado")
+    assert "hecho" in say("cierra #1")
+    assert "revisar contratos" not in say("mis pendientes")
+    assert "abierto" in say("reabre #1")
+
+
+def test_pwa_legacy_close_hook_updates_record_and_checkbox(tasks, tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "execute_tool", EXECUTE_TOOL)
+    agenda = tmp_path / "AGENDA.md"
+    agenda.write_text("- [ ] Revisar contratos\n- [ ] Validar expediente manual\n")
+    tasks.import_agenda(agenda)
+    assert core.execute_tool("completar_pendiente", {"texto": "Revisar contratos"}).startswith("OK")
+    assert tasks.get(1)["status"] == "hecho"
+    assert agenda.read_text().startswith("- [x] Revisar contratos")
+    task_id, _ = tasks.add("Verificar respuesta", "seguimiento", "chat")
+    assert core.execute_tool("completar_pendiente", {"texto": f"#{task_id}"}).startswith("OK")
+    assert tasks.get(task_id)["status"] == "hecho"
+
+
+@pytest.mark.parametrize("message", ["/haiku dime cómo organizarme", "Dame un reporte de avance"])
+def test_anthropic_401_falls_back_without_raw_error(tasks, monkeypatch, message):
+    def rejected(*args, **kwargs):
+        error = HTTPError(core.ANTHROPIC_API_BASE, 401, "Unauthorized", {}, None)
+        error.body = '{"message":"invalid x-api-key","request_id":"private"}'
+        raise error
+
+    def fallback(prompt, history, _message):
+        assert "No tienes herramientas" in prompt
+        assert not history
+        return "Puedo darte orientación general."
+
+    monkeypatch.setattr(core, "http_post_json", rejected)
+    monkeypatch.setattr(core, "call_deepseek", fallback)
+    text, route = core.call_llm("fake-key", "private memory", [], message)
+    assert route == "deepseek-auth-fallback"
+    assert text.startswith(core.ANTHROPIC_AUTH_NOTICE)
+    assert "orientación general" in text
+    assert "invalid x-api-key" not in text and "private" not in text
+
+
+def test_anthropic_401_uses_registry_instead_of_guessing_sources(tasks, monkeypatch):
+    tasks.add("Revisar contratos", "pendiente", "chat")
+    monkeypatch.setattr(core, "http_post_json", lambda *_a, **_kw: pytest.fail("sin clave no se llama a Claude"))
+    text, route = core.call_llm("", "", [], "¿De dónde salió el reporte?")
+    assert route == "pendientes-fallback"
+    assert text.startswith(core.ANTHROPIC_AUTH_NOTICE)
+    assert "Revisar contratos" in text and "origen: chat" in text
+
+
+def test_scheduler_nudges_dedupe_and_retry_delivery(tasks, monkeypatch):
+    import scheduler
+
+    stale, _ = tasks.add("Revisar expediente anterior", "pendiente", "chat")
+    tasks.clock = lambda: NOW + timedelta(days=8)
+    fresh, _ = tasks.add("Pedir respuesta", "seguimiento", "chat", review="2026-12-16", due="2026-12-16")
+    tasks.add("Idea no ejecutable", "funcionalidad", "chat", due="2026-12-16")
+    monkeypatch.setattr(core, "_donna_kawiil", lambda: d.Kawiil("http://example.invalid", "", "", ""))
+    sent = []
+    monkeypatch.setattr(scheduler, "send_telegram", lambda text: sent.append(text) or len(sent) != 1)
+    scheduler.tick_donna(tasks.clock())
+    assert len(sent) == 1
+    scheduler.tick_donna(tasks.clock())
+    assert len(sent) == 4 and sent[0] == sent[1]
+    assert any("Sin cambios" in text and f"#{stale}" in text for text in sent)
+    assert {text.splitlines()[0] for text in sent if f"#{fresh}" in text} == {
+        "📋 Seguimiento previsto para 2026-12-16", "📋 Vencimiento 2026-12-16",
+    }
+    registry_reopened = d.Registry(tasks.path, clock=tasks.clock)
+    monkeypatch.setattr(core, "_donna_registry", lambda: registry_reopened)
+    scheduler.tick_donna(tasks.clock())
+    assert len(sent) == 4 and tasks.get(stale)["status"] == "abierto"
+
+
+class MockResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self):
+        return json.dumps(self.payload).encode()
+
+
+def test_dispatch_and_poll_use_separate_tokens_and_keep_local_open(tasks, monkeypatch):
+    user, agent, job = (str(uuid4()) for _ in range(3))
+    client = d.Kawiil("http://example.invalid", "read", "send", user)
+    monkeypatch.setattr(core, "_donna_kawiil", lambda: client)
+    task_id, _ = tasks.add("Revisar contrato", "pendiente", "chat", project="Vizum")
+    calls = []
+
+    def open_request(request, timeout):
+        path = request.selector
+        headers = dict(request.header_items())
+        calls.append((request.get_method(), path))
+        if request.get_method() == "GET":
+            assert headers["Authorization"] == "Bearer read"
+            assert "X-kawiil-dispatch-token" not in headers
+            if path == "/api/agents":
+                return MockResponse({"agents": [{"id": agent, "name": "amatl", "status": "idle"}]})
+            assert path == f"/api/tasks/{job}"
+            return MockResponse({"id": job, "status": "completed", "result_summary": "Contrato revisado"})
+        assert path == "/api/tasks/dispatch"
+        assert headers["X-kawiil-dispatch-token"] == "send" and "Authorization" not in headers
+        body = json.loads(request.data)
+        assert body["user_id"] == user and body["agent_id"] == agent
+        assert body["input_context"] == {"donna_task_id": task_id, "project": "Vizum"}
+        return MockResponse({"task_id": job})
+
+    monkeypatch.setattr(client.opener, "open", open_request)
+    blocked, _ = core.call_llm("", "", [], f"Delega #{task_id} a amatl", donna_dispatch_allowed=False)
+    assert "cuenta autorizada" in blocked and not calls
+    answer, _ = core.call_llm("", "", [], f"Delega #{task_id} a amatl")
+    assert job in answer
+    assert "no lo reenvié" in core.call_llm("", "", [], f"Delega #{task_id} a amatl")[0]
+    client.poll(tasks)
+    client.poll(tasks)
+    assert calls == [("GET", "/api/agents"), ("POST", "/api/tasks/dispatch"), ("GET", f"/api/tasks/{job}")]
+    detail = core.call_llm("", "", [], f"Estado #{task_id}")[0]
+    assert "Contrato revisado" in detail and job in detail
+    assert tasks.get(task_id)["status"] == "en curso"
+    [(number, event, message)] = list(tasks.notifications(NOW.date()))
+    assert number == task_id and "Terminó" in message
+    tasks.mark_notified(number, event)
+    assert not list(tasks.notifications(NOW.date()))
+
+
+def test_uncertain_dispatch_never_resends(tasks, monkeypatch):
+    client = d.Kawiil("http://example.invalid", "read", "send", str(uuid4()))
+    number, _ = tasks.add("Revisar contrato", "pendiente", "chat")
+    calls = []
+
+    def api(path, body=None):
+        calls.append(path)
+        if not body:
+            return {"agents": [{"name": "amatl", "id": str(uuid4())}]}
+        raise URLError("timeout después de enviar")
+
+    monkeypatch.setattr(client, "_request", api)
+    assert "No pude confirmar" in client.dispatch(tasks, number, "amatl")
+    assert "no lo reenvié" in client.dispatch(tasks, number, "amatl")
+    assert calls == ["/api/agents", "/api/tasks/dispatch"]
