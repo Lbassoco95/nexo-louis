@@ -2511,8 +2511,7 @@ def _donna_allowed():
     return getattr(_TURN, "donna_allowed", True)
 
 
-def try_deterministic_task_capture(user_message: str) -> str | None:
-    """Captura encargos personales explícitos sin depender del modelo."""
+def _donna_capture_parts(user_message):
     if not user_message:
         return None
     msg = strip_override_prefix(user_message.strip())
@@ -2531,6 +2530,15 @@ def try_deterministic_task_capture(user_message: str) -> str | None:
         return None
     if len(body) < 6 or len(body.split()) < 2:  # exige sustancia, evita falsos positivos
         return None
+    return kind, body
+
+
+def try_deterministic_task_capture(user_message: str) -> str | None:
+    """Captura encargos personales explícitos sin depender del modelo."""
+    parsed = _donna_capture_parts(user_message)
+    if not parsed:
+        return None
+    kind, body = parsed
     if not _donna_allowed():
         return _DONNA_PRIVATE_NOTICE
     try:
@@ -2636,33 +2644,40 @@ def _donna_legacy_edit(task, *, title=None, closed=None):
     path.write_text("".join(lines))
 
 
-def _donna_route(message, history):
+def _donna_intent(message, history):
     msg = (message or "").strip()
     dispatch = re.fullmatch(r"delega\s+#(\d{1,12})\s+a\s+([^\r\n]+)", msg, re.I)
-    if dispatch:
-        if not _donna_allowed():
-            return _DONNA_PRIVATE_NOTICE
-        try:
-            client = _donna_kawiil()
-        except ValueError as exc:
-            return str(exc)
-        return client.dispatch(_donna_registry(), int(dispatch[1]), dispatch[2].strip())
     task_id = re.search(r"#(\d{1,12})\b", msg)
     has_source = _DONNA_SOURCE_RE.search(msg)
     update = re.fullmatch(r"(cierra|completa|reabre|cancela|actualiza)\s+(?:pendiente\s+)?#(\d{1,12})(?:\s*:\s*(.+))?", msg, re.I | re.S)
-    detail = task_id and (has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I))
+    detail = task_id if has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I) else None
     listing = _DONNA_LIST_RE.search(msg)
     clarification = has_source and (
         re.search(r"\b(?:revuelt[ao]s?|hallazgos|pendientes)\b", msg, re.I)
         or any(_DONNA_LIST_RE.search(item.get("content", "")) for item in (history or [])
                if item.get("role") == "user" and isinstance(item.get("content"), str)))
-    if not (update or detail or listing or clarification):
+    return dispatch, update, detail, listing, clarification
+
+
+def is_donna_task_command(message, history):
+    return bool(_donna_capture_parts(message)) or any(_donna_intent(message, history))
+
+
+def _donna_route(message, history):
+    dispatch, update, detail, listing, clarification = _donna_intent(message, history)
+    if not (dispatch or update or detail or listing or clarification):
         return None
     if not _donna_allowed():
         return _DONNA_PRIVATE_NOTICE
+    if dispatch:
+        try:
+            client = _donna_kawiil()
+        except ValueError as exc:
+            return str(exc)
+        return client.dispatch(_donna_registry(), int(dispatch[1]), dispatch[2].strip())
     registry = _donna_registry()
     if update or detail:
-        number = int((update[2] if update else task_id[1]))
+        number = int(update[2] if update else detail[1])
         task = registry.get(number)
         if not task:
             return f"No encontré el registro #{number}."
@@ -2683,6 +2698,7 @@ def _donna_route(message, history):
     if clarification and not listing:
         return ("No puedo atribuir ni dar por actualizado un punto de la respuesta anterior sin un registro. "
                 "Dime su #ID para ver su origen y última actualización.\n\n" + _donna_listing(registry))
+    msg = message.strip()
     features = bool(re.search(r"\b(?:backlog|funcionalidades)\b", msg, re.I))
     today = registry.clock().astimezone(TZ_CDMX).date()
     days = 6 - today.weekday() if re.search(r"esta semana", msg, re.I) else 0 if re.search(r"\bhoy\b", msg, re.I) else None

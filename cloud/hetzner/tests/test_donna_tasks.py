@@ -1,3 +1,4 @@
+import importlib
 import json
 import sys
 from datetime import datetime, timedelta, timezone
@@ -126,6 +127,23 @@ def test_steward_archives_only_selected_checkbox_with_duplicate_title(tasks, tmp
     assert tasks.get(2)["status"] == "hecho"
     assert "Archivé 1" in core.aplicar_cierres_steward("1")
     assert tasks.get(1)["status"] == "hecho"
+
+
+@pytest.mark.parametrize("text,title", [
+    ("Pendiente: generar PDF", "generar PDF"),
+    ("Seguimiento: preparar informe", "preparar informe"),
+])
+def test_telegram_task_command_beats_document_flow(tasks, tmp_path, monkeypatch, text, title):
+    bridge = importlib.import_module("telegram-bridge")
+    monkeypatch.setattr(bridge, "HISTORY_FILE", tmp_path / "telegram-history.jsonl")
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(bridge, "_promete_documento", lambda _response: True)
+    monkeypatch.setattr(core, "generar_documento_directo",
+                        lambda *_args: pytest.fail("un título no es una solicitud de documento"))
+    assert core.needs_doc_sonnet(text)
+    bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
+    assert tasks.get(1)["title"] == title
 
 
 @pytest.mark.parametrize("message", ["/haiku dime cómo organizarme", "Dame un reporte de avance"])

@@ -604,11 +604,12 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
     # 28 turnos: ventana amplia para sostener tareas multi-paso (alta de clientes,
     # proyectos y tareas en kawiil-central) sin perder el hilo entre mensajes.
     history = core.load_history(HISTORY_FILE, max_turns=28)[:-1]
+    donna_command = core.is_donna_task_command(user_input, history)
 
     # Pedido de documento (PDF/PPTX/XLSX): flujo DIRECTO determinístico.
     # No dependemos de tool-calling — Sonnet escribe el contenido, nosotros generamos
     # el archivo. Esto garantiza la entrega del documento.
-    if core.needs_doc_sonnet(user_input):
+    if not donna_command and core.needs_doc_sonnet(user_input):
         log.info("→ Documento directo (Sonnet escribe contenido → PDF/PPTX/XLSX)")
         response, model_used = core.generar_documento_directo(
             api_key, system_prompt, history, user_input
@@ -640,7 +641,7 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
     # Red de seguridad: si Polo pidió un documento y el modelo escribió el contenido
     # como texto largo PERO no llamó generar_documento (no encoló archivo), generamos
     # el PDF aquí mismo de forma determinística. Así nunca queda en "voy a generar".
-    if not pending_files and core.needs_doc_sonnet(user_input) and len(response) > 1200:
+    if not donna_command and not pending_files and core.needs_doc_sonnet(user_input) and len(response) > 1200:
         try:
             titulo = (user_input or "documento")[:70].strip().rstrip(".?!")
             pdf = core._generar_pdf(titulo, response, core.AGENT_NAME)
@@ -655,7 +656,7 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
     # encoló nada — el caso "voy a generar los perfiles de puesto" y no regresa. No
     # dependía de que tu mensaje dijera 'PDF'. Lo generamos de verdad por el flujo
     # directo (Sonnet escribe el contenido → archivo) para cerrar el seguimiento.
-    elif not pending_files and _promete_documento(response):
+    elif not donna_command and not pending_files and _promete_documento(response):
         try:
             log.info("→ Louis prometió documento sin entregarlo; generando vía flujo directo")
             doc_resp, _m = core.generar_documento_directo(
