@@ -2746,6 +2746,24 @@ def is_document_request(message):
     return needs_doc_sonnet(message)
 
 
+def _donna_provenance_rows(registry, detail, titles, ordinal, history):
+    if titles:
+        return titles
+    task_id = _donna_ordinal_task_id(ordinal, history) if ordinal else int(detail[1]) if detail else None
+    task = registry.get(task_id) if task_id is not None else None
+    return [task] if task else []
+
+
+def resolve_donna_provenance(question, history):
+    if not _donna_allowed() or not is_donna_provenance_question(question):
+        return None
+    _, _, detail, _, titles, ordinal, _ = _donna_intent(question, history)
+    if not (detail or titles or ordinal):
+        return None
+    rows = _donna_provenance_rows(_donna_registry(), detail, titles, ordinal, history)
+    return "\n".join(donna_tasks.describe(row) for row in rows) or None
+
+
 def _donna_route(message, history):
     dispatch, update, detail, listing, titles, ordinal, clarification = _donna_intent(message, history)
     if not (dispatch or update or detail or listing or titles or ordinal or clarification):
@@ -2758,34 +2776,32 @@ def _donna_route(message, history):
         except ValueError as exc:
             return str(exc)
         return client.dispatch(_donna_registry(), int(dispatch[1]), dispatch[2].strip())
-    if titles:
-        return "\n".join(donna_tasks.describe(task) for task in titles)
     registry = _donna_registry()
+    if not update and (detail or titles or ordinal):
+        rows = _donna_provenance_rows(registry, detail, titles, ordinal, history)
+        if rows:
+            return "\n".join(donna_tasks.describe(row) for row in rows)
     if ordinal:
-        task_id = _donna_ordinal_task_id(ordinal, history)
-        task = registry.get(task_id) if task_id is not None else None
-        if task:
-            return donna_tasks.describe(task)
         return "No pude identificar ese elemento en el último listado. Dime su #ID para consultar el origen."
-    if update or detail:
-        number = int(update[2] if update else detail[1])
+    if detail and not update:
+        return f"No encontré el registro #{int(detail[1])}."
+    if update:
+        number = int(update[2])
         task = registry.get(number)
         if not task:
             return f"No encontré el registro #{number}."
-        if update:
-            states = {"cierra": "hecho", "completa": "hecho", "reabre": "abierto", "cancela": "cancelado"}
-            verb = update[1].lower()
-            try:
-                fields = ({"status": states[verb]} if verb in states else
-                          _donna_fields(update[3] or "", update=True))
-                changed = registry.update(number, **fields)
-            except ValueError as exc:
-                return str(exc)
-            if task["legacy_key"]:
-                _donna_legacy_edit(task, title=changed["title"] if "title" in fields else None,
-                                   closed=changed["status"] in donna_tasks.FINAL if "status" in fields else None)
-            task = changed
-        return donna_tasks.describe(task)
+        states = {"cierra": "hecho", "completa": "hecho", "reabre": "abierto", "cancela": "cancelado"}
+        verb = update[1].lower()
+        try:
+            fields = ({"status": states[verb]} if verb in states else
+                      _donna_fields(update[3] or "", update=True))
+            changed = registry.update(number, **fields)
+        except ValueError as exc:
+            return str(exc)
+        if task["legacy_key"]:
+            _donna_legacy_edit(task, title=changed["title"] if "title" in fields else None,
+                               closed=changed["status"] in donna_tasks.FINAL if "status" in fields else None)
+        return donna_tasks.describe(changed)
     if clarification and not listing:
         return _DONNA_CLARIFICATION + _donna_listing(registry)
     msg = message.strip()
@@ -6334,7 +6350,8 @@ def _es_analisis_legal(msg: str) -> bool:
 
 
 def generar_documento_directo(api_key: str, system_prompt: str, history: list,
-                              user_message: str, *, provenance_question: str = "") -> tuple:
+                              user_message: str, *, provenance_question: str = "",
+                              provenance_report: str = "") -> tuple:
     """Flujo DIRECTO y determinístico para pedidos de documento.
 
     En vez de depender de que el modelo llame una tool (poco confiable), hace UNA
@@ -6345,6 +6362,14 @@ def generar_documento_directo(api_key: str, system_prompt: str, history: list,
     Returns: (texto_confirmacion, model_used).
     """
     tipo = _doc_tipo_de_mensaje(user_message)
+    if provenance_report:
+        titulo = "Procedencia de pendientes"
+        resultado = _generar_documento_tool(
+            tipo, titulo, "\n".join(f"- {line}" for line in provenance_report.splitlines()),
+        )
+        if resultado.startswith("ERROR"):
+            return f"⚠️ {resultado}", "doc-error"
+        return f"📄 Listo: *{titulo}*. Te lo mando como {tipo.upper()} aquí abajo.", f"doc-{tipo}"
     # Contexto: últimas conversaciones para que el documento use lo ya discutido.
     ctx_msgs = []
     for h in (history or [])[-8:]:

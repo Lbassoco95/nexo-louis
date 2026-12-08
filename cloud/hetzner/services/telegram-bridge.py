@@ -618,8 +618,12 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
         document_context = {}
         if combined_request:
             question, document_request = combined_request
-            document_context["provenance_question"] = question
-            if donna_command:
+            provenance = core.resolve_donna_provenance(question, history)
+            if provenance:
+                document_context["provenance_report"] = provenance
+            else:
+                document_context["provenance_question"] = question
+            if donna_command and provenance is None:
                 provenance, _ = core.call_llm(api_key, system_prompt, history, question, history_file=HISTORY_FILE)
             history = history + [{"role": "user", "content": question}]
             if provenance is not None:
