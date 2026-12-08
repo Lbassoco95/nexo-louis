@@ -146,6 +146,22 @@ def test_telegram_task_command_beats_document_flow(tasks, tmp_path, monkeypatch,
     assert tasks.get(1)["title"] == title
 
 
+def test_telegram_pdf_is_not_inferred_as_provenance_after_list(tasks, tmp_path, monkeypatch):
+    bridge = importlib.import_module("telegram-bridge")
+    history_file = tmp_path / "telegram-history.jsonl"
+    monkeypatch.setattr(bridge, "HISTORY_FILE", history_file)
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    core.append_history(history_file, "user", "Mis pendientes")
+    core.append_history(history_file, "assistant", "Todo en orden.")
+    documents = []
+    monkeypatch.setattr(core, "generar_documento_directo",
+                        lambda _key, _prompt, _history, msg: (documents.append(msg) or "Listo", "doc"))
+    text = "Genera un PDF de dónde viene el agua"
+    bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
+    assert documents == [text]
+
+
 @pytest.mark.parametrize("message", ["/haiku dime cómo organizarme", "Dame un reporte de avance"])
 def test_anthropic_401_falls_back_without_raw_error(tasks, monkeypatch, message):
     def rejected(*args, **kwargs):

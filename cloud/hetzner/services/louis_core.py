@@ -2652,7 +2652,7 @@ def _donna_intent(message, history):
     update = re.fullmatch(r"(cierra|completa|reabre|cancela|actualiza)\s+(?:pendiente\s+)?#(\d{1,12})(?:\s*:\s*(.+))?", msg, re.I | re.S)
     detail = task_id if has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I) else None
     listing = _DONNA_LIST_RE.search(msg)
-    clarification = has_source and (
+    clarification = has_source and not needs_doc_sonnet(msg) and (
         re.search(r"\b(?:revuelt[ao]s?|hallazgos|pendientes)\b", msg, re.I)
         or any(_DONNA_LIST_RE.search(item.get("content", "")) for item in (history or [])
                if item.get("role") == "user" and isinstance(item.get("content"), str)))
