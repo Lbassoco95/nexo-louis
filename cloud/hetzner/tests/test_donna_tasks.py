@@ -250,7 +250,7 @@ def test_telegram_provenance_does_not_execute_cited_document_instruction(tasks, 
     monkeypatch.setattr(bridge, "telegram_send_message", lambda _token, _chat, text, **_: replies.append(text))
     monkeypatch.setattr(core, "get_pending_files", lambda: [])
     monkeypatch.setattr(core, "generar_documento_directo", lambda *_: pytest.fail("la orden era parte del título"))
-    tasks.add("Contrato", "pendiente", "chat de prueba")
+    tasks.add(cited_item.removeprefix("lo de ").strip('"«»“”'), "pendiente", "chat de prueba")
     text = f"¿De dónde salió {cited_item}?"
     bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
     assert len(replies) == 1
@@ -300,7 +300,41 @@ def test_telegram_answers_provenance_and_generates_explicit_document(tasks, tmp_
     assert replies[1] == "Documento listo"
 
 
-@pytest.mark.parametrize("message", ["/haiku dime cómo organizarme", "Dame un reporte de avance"])
+def test_provenance_matches_registry_title_and_not_an_older_listing(tasks):
+    task_id, _ = tasks.add("Revisar el contrato", "pendiente", "chat de prueba")
+    tasks.add("Preparar el informe", "pendiente", "otro chat")
+    answer, route = core.call_llm("", "", [], '¿De dónde salió lo de "REVISAR EL CONTRATO"?')
+    assert route == "pendientes"
+    assert f"#{task_id}" in answer and "chat de prueba" in answer
+    assert "Preparar el informe" not in answer
+    listing = {"role": "user", "content": "Mis pendientes"}
+    assert core.is_donna_task_command("¿De dónde salió eso?", [listing])
+    assert not core.is_donna_task_command("¿De dónde salió eso?", [listing, {"role": "user", "content": "Otra cosa"}])
+
+
+def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_path, monkeypatch):
+    bridge = importlib.import_module("telegram-bridge")
+    history_file = tmp_path / "telegram-history.jsonl"
+    monkeypatch.setattr(bridge, "HISTORY_FILE", history_file)
+    core.append_history(history_file, "user", "Mis pendientes")
+    tasks.add("Revisar el contrato", "pendiente", "chat privado")
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "call_llm", lambda *_args, **_kwargs: pytest.fail("no era una consulta del registro"))
+    documents = []
+    monkeypatch.setattr(core, "generar_documento_directo",
+                        lambda _key, _prompt, _history, msg: (documents.append(msg) or "Listo", "doc"))
+    text = "¿De dónde salió esta cifra? Envíame un PDF con la explicación"
+    assert not core.is_donna_task_command(text, [])
+    bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
+    assert documents == [text]
+
+
+@pytest.mark.parametrize("message", [
+    "/haiku dime cómo organizarme",
+    "Dame un reporte de avance",
+    "/haiku ¿De dónde salió esta cifra?",
+])
 def test_anthropic_401_falls_back_without_raw_error(tasks, monkeypatch, message):
     def rejected(*args, **kwargs):
         error = HTTPError(core.ANTHROPIC_API_BASE, 401, "Unauthorized", {}, None)
@@ -324,7 +358,7 @@ def test_anthropic_401_falls_back_without_raw_error(tasks, monkeypatch, message)
 def test_anthropic_401_uses_registry_instead_of_guessing_sources(tasks, monkeypatch):
     tasks.add("Revisar contratos", "pendiente", "chat")
     monkeypatch.setattr(core, "http_post_json", lambda *_a, **_kw: pytest.fail("sin clave no se llama a Claude"))
-    text, route = core.call_llm("", "", [], "¿De dónde salió el reporte?")
+    text, route = core.call_llm("", "", [], "/haiku ¿De dónde salió el reporte de la agenda?")
     assert route == "pendientes-fallback"
     assert text.startswith(core.ANTHROPIC_AUTH_NOTICE)
     assert "Revisar contratos" in text and "origen: chat" in text

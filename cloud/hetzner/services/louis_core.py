@@ -2281,7 +2281,7 @@ def needs_doc_sonnet(user_message: str) -> bool:
 
 def needs_sonnet_auto(user_message: str) -> bool:
     """Ruta Sonnet sin prefijo: escritura memoria, agentes legales o documentos."""
-    return needs_memory_write(user_message) or needs_legal_sonnet(user_message) or needs_doc_sonnet(user_message)
+    return needs_memory_write(user_message) or needs_legal_sonnet(user_message) or is_document_request(user_message)
 
 
 def _memory_write_billing_msg() -> str:
@@ -2568,7 +2568,7 @@ _DONNA_QUOTED = (
 )
 _DONNA_DOC_REQUEST_RE = re.compile(
     rf"(?P<question>(?:{_DONNA_QUOTED}|(?!(?:{_DONNA_QUOTED}))[^?\n])*[?\n])"
-    r"\s*(?:y\s+)?(?P<request>¡?\s*(?:hazme|g[eé]nera(?:me)?|prepara(?:me)?)\s+"
+    r"\s*(?:y\s+)?(?P<request>¡?\s*(?:hazme|g[eé]nera(?:me)?|prepara(?:me)?|env[ií]a(?:me)?)\s+"
     r"(?:(?:un|el)\s+)?(?:pdf|documento|informe)\b.*)", re.I | re.S,
 )
 
@@ -2654,6 +2654,20 @@ def _donna_legacy_edit(task, *, title=None, closed=None):
     path.write_text("".join(lines))
 
 
+def _donna_provenance_titles(msg, source_question):
+    if not source_question or not _donna_allowed():
+        return []
+    reference = re.sub(r"^lo\s+de\s+", "", msg[source_question.end():].strip().removesuffix("?").strip(), flags=re.I)
+    if re.fullmatch(_DONNA_QUOTED, reference):
+        reference = reference[1:-1]
+    reference = " ".join(reference.casefold().split())
+    if not reference:
+        return []
+    registry = _donna_registry()
+    return [row for features in (False, True) for row in registry.list(features=features, include_closed=True)
+            if " ".join(row["title"].casefold().split()) == reference]
+
+
 def _donna_intent(message, history):
     msg = (message or "").strip()
     dispatch = re.fullmatch(r"delega\s+#(\d{1,12})\s+a\s+([^\r\n]+)", msg, re.I)
@@ -2663,13 +2677,13 @@ def _donna_intent(message, history):
     detail = task_id if has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I) else None
     listing = _DONNA_LIST_RE.search(msg)
     source_question = _DONNA_SOURCE_QUESTION_RE.match(msg)
-    document_keywords = needs_doc_sonnet(msg)
-    clarification = has_source and (source_question or not document_keywords) and (
-        (source_question and document_keywords)
-        or re.search(r"\b(?:revuelt[ao]s?|hallazgos|pendientes)\b", msg, re.I)
-        or any(_DONNA_LIST_RE.search(item.get("content", "")) for item in (history or [])
-               if item.get("role") == "user" and isinstance(item.get("content"), str)))
-    return dispatch, update, detail, listing, clarification
+    titles = _donna_provenance_titles(msg, source_question) if not (dispatch or update or detail or listing) else []
+    previous_user = next((item["content"] for item in reversed(history or [])
+                          if item.get("role") == "user" and isinstance(item.get("content"), str)), "")
+    references_listing = not source_question or re.fullmatch(
+        r"\s*(?:eso|esto|lo anterior|la lista|(?:los|mis) pendientes)\s*\??", msg[source_question.end():], re.I)
+    clarification = has_source and references_listing and _DONNA_LIST_RE.search(previous_user) and not is_document_request(msg)
+    return dispatch, update, detail, listing, titles, clarification
 
 
 def is_donna_task_command(message, history):
@@ -2689,9 +2703,19 @@ def split_donna_provenance_document(message):
     return None
 
 
+def is_donna_provenance_question(message):
+    return bool(_DONNA_SOURCE_QUESTION_RE.match(message or ""))
+
+
+def is_document_request(message):
+    if is_donna_provenance_question(message):
+        return bool(split_donna_provenance_document(message))
+    return needs_doc_sonnet(message)
+
+
 def _donna_route(message, history):
-    dispatch, update, detail, listing, clarification = _donna_intent(message, history)
-    if not (dispatch or update or detail or listing or clarification):
+    dispatch, update, detail, listing, titles, clarification = _donna_intent(message, history)
+    if not (dispatch or update or detail or listing or titles or clarification):
         return None
     if not _donna_allowed():
         return _DONNA_PRIVATE_NOTICE
@@ -2701,6 +2725,8 @@ def _donna_route(message, history):
         except ValueError as exc:
             return str(exc)
         return client.dispatch(_donna_registry(), int(dispatch[1]), dispatch[2].strip())
+    if titles:
+        return "\n".join(donna_tasks.describe(task) for task in titles)
     registry = _donna_registry()
     if update or detail:
         number = int(update[2] if update else detail[1])
@@ -10213,7 +10239,7 @@ def call_claude(api_key: str, system_prompt: str, history: list, user_message: s
     # Pedido de documento (PDF/PPTX/XLSX): forzar uso de tool en el 1er turno.
     # Solo con Sonnet (con Haiku el tool_choice forzado devolvía contenido vacío).
     # Evita que Sonnet diga 'genero el dictamen ahora' sin llamar la tool.
-    _force_doc = needs_doc_sonnet(user_message or "") and model == CLAUDE_SONNET
+    _force_doc = is_document_request(user_message) and model == CLAUDE_SONNET
     # PROMPT CACHING: tools + system son idénticos entre llamadas y entre las 8
     # vueltas del loop. Cachearlos reduce el input ~90% (cache_read ≈ 10% del
     # precio normal). Sin esto, cada vuelta re-paga el system prompt gigante +
@@ -10554,12 +10580,12 @@ def _call_llm_impl(
     # Todo lo demás que necesite tools (correos, recordatorios, kawiil-central,
     # browser, memoria) corre en HAIKU, que soporta tool-use y cuesta ≈1/3.
     if needs_claude(user_message) or needs_sonnet_auto(user_message) or needs_tools(user_message):
-        usa_sonnet = needs_claude(user_message) or needs_legal_sonnet(user_message) or needs_doc_sonnet(user_message)
+        usa_sonnet = needs_claude(user_message) or needs_legal_sonnet(user_message) or is_document_request(user_message)
         modelo_tools = CLAUDE_SONNET if usa_sonnet else CLAUDE_HAIKU
         reason = (
             "prefijo /sonnet" if needs_claude(user_message) else
             "dictamen legal" if needs_legal_sonnet(user_message) else
-            "documento PDF/PPTX/XLSX" if needs_doc_sonnet(user_message) else
+            "documento PDF/PPTX/XLSX" if is_document_request(user_message) else
             "escritura memoria" if needs_memory_write(user_message) else
             "herramienta/datos"
         )
@@ -10590,7 +10616,7 @@ def _call_llm_impl(
 
 
 def _anthropic_auth_fallback(message, *, use_deepseek=True):
-    if needs_operational_context(message) or _DONNA_SOURCE_RE.search(message or ""):
+    if needs_operational_context(message):
         if not _donna_allowed():
             return f"{ANTHROPIC_AUTH_NOTICE}\n\n{_DONNA_PRIVATE_NOTICE}", "pendientes-fallback"
         local = _donna_listing(_donna_registry())
