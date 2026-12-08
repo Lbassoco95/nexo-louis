@@ -605,16 +605,25 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
     # proyectos y tareas en kawiil-central) sin perder el hilo entre mensajes.
     history = core.load_history(HISTORY_FILE, max_turns=28)[:-1]
     donna_command = core.is_donna_task_command(user_input, history)
+    combined_request = core.split_donna_provenance_document(user_input, history)
 
     # Pedido de documento (PDF/PPTX/XLSX): flujo DIRECTO determinístico.
     # No dependemos de tool-calling — Sonnet escribe el contenido, nosotros generamos
     # el archivo. Esto garantiza la entrega del documento.
-    if not donna_command and core.needs_doc_sonnet(user_input):
+    if combined_request or (not donna_command and core.needs_doc_sonnet(user_input)):
         log.info("→ Documento directo (Sonnet escribe contenido → PDF/PPTX/XLSX)")
+        document_request = user_input
+        provenance = None
+        if combined_request:
+            question, document_request = combined_request
+            provenance, _ = core.call_llm(api_key, system_prompt, history, question, history_file=HISTORY_FILE)
+            history = history + [{"role": "user", "content": question},
+                                 {"role": "assistant", "content": provenance}]
+            telegram_send_message(telegram_token, chat_id, provenance, parse_mode="Markdown")
         response, model_used = core.generar_documento_directo(
-            api_key, system_prompt, history, user_input
+            api_key, system_prompt, history, document_request
         )
-        core.append_history(HISTORY_FILE, "assistant", response)
+        core.append_history(HISTORY_FILE, "assistant", f"{provenance}\n\n{response}" if provenance else response)
         telegram_send_message(telegram_token, chat_id, response, parse_mode="Markdown")
         for content, fname, cap in core.get_pending_files():
             try:

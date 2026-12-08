@@ -236,6 +236,33 @@ def test_telegram_provenance_wins_over_document_keywords(tasks, tmp_path, monkey
     assert "chat de prueba" in replies[-1]
 
 
+@pytest.mark.parametrize("request_text", ["Hazme un PDF", "Genera un documento", "Prepara el informe"])
+@pytest.mark.parametrize("by_id", [True, False])
+def test_telegram_answers_provenance_and_generates_explicit_document(tasks, tmp_path, monkeypatch, request_text, by_id):
+    bridge = importlib.import_module("telegram-bridge")
+    history_file = tmp_path / "telegram-history.jsonl"
+    monkeypatch.setattr(bridge, "HISTORY_FILE", history_file)
+    replies = []
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda _token, _chat, text, **_: replies.append(text))
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    task_id, _ = tasks.add("Preparar el informe", "pendiente", "chat de prueba")
+    core.append_history(history_file, "user", "Mis pendientes")
+    question = f"¿De dónde salió #{task_id}?" if by_id else "¿De dónde salió lo de preparar el informe?"
+
+    def generate(_key, _prompt, history, msg):
+        assert msg == request_text
+        assert history[-2]["content"] == question
+        assert "chat de prueba" in history[-1]["content"]
+        return "Documento listo", "doc"
+
+    monkeypatch.setattr(core, "generar_documento_directo", generate)
+    text = f"{question} {request_text}"
+    bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
+    assert len(replies) == 2
+    assert "chat de prueba" in replies[0]
+    assert replies[1] == "Documento listo"
+
+
 @pytest.mark.parametrize("message", ["/haiku dime cómo organizarme", "Dame un reporte de avance"])
 def test_anthropic_401_falls_back_without_raw_error(tasks, monkeypatch, message):
     def rejected(*args, **kwargs):

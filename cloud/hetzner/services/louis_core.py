@@ -2562,6 +2562,10 @@ _DONNA_LIST_RE = re.compile(
 _DONNA_SOURCE_RE = re.compile(
     r"\b(?:de\s+d[oó]nde|origen|fuente|actualizad[ao])\b", re.I)
 _DONNA_SOURCE_QUESTION_RE = re.compile(r"^\s*[¿?]*\s*de\s+d[oó]nde\s+(?:sali[oó]|viene)\b", re.I)
+_DONNA_DOC_REQUEST_RE = re.compile(
+    r"[?!.\n]\s*(?P<request>¡?\s*(?:hazme|g[eé]nera(?:me)?|prepara(?:me)?)\s+"
+    r"(?:(?:un|el)\s+)?(?:pdf|documento|informe)\b.*)", re.I | re.S,
+)
 
 
 def _donna_listing(registry, *, features=False, today=None, days=None):
@@ -2662,6 +2666,18 @@ def _donna_intent(message, history):
 
 def is_donna_task_command(message, history):
     return bool(_donna_capture_parts(message)) or any(_donna_intent(message, history))
+
+
+def split_donna_provenance_document(message, history):
+    if not _DONNA_SOURCE_QUESTION_RE.match(message):
+        return None
+    match = _DONNA_DOC_REQUEST_RE.search(message)
+    if match:
+        question = message[:match.start() + 1].strip()
+        request = match["request"].strip()
+        if is_donna_task_command(question, history) and needs_doc_sonnet(request):
+            return question, request
+    return None
 
 
 def _donna_route(message, history):
