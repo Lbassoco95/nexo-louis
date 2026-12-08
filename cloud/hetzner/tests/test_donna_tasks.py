@@ -322,12 +322,19 @@ def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_pa
     monkeypatch.setattr(core, "get_pending_files", lambda: [])
     monkeypatch.setattr(core, "call_llm", lambda *_args, **_kwargs: pytest.fail("no era una consulta del registro"))
     documents = []
-    monkeypatch.setattr(core, "generar_documento_directo",
-                        lambda _key, _prompt, _history, msg: (documents.append(msg) or "Listo", "doc"))
-    text = "¿De dónde salió esta cifra? Envíame un PDF con la explicación"
+    question = "¿De dónde salió esta cifra en Excel?"
+    request = "Envíame un PDF con la explicación"
+
+    def generate(_key, _prompt, history, msg):
+        assert history[-1] == {"role": "user", "content": question}
+        documents.append((msg, core._doc_tipo_de_mensaje(msg)))
+        return "Listo", "doc"
+
+    monkeypatch.setattr(core, "generar_documento_directo", generate)
+    text = f"{question} {request}"
     assert not core.is_donna_task_command(text, [])
     bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
-    assert documents == [text]
+    assert documents == [(request, "pdf")]
 
 
 @pytest.mark.parametrize("message", [
