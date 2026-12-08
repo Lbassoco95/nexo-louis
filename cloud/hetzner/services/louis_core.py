@@ -2679,6 +2679,8 @@ def _donna_provenance_titles(msg, source_question):
 def _donna_latest_listing(history):
     for item in reversed(history or []):
         reply = item.get("content")
+        if item.get("role") == "user" and isinstance(reply, str) and is_agents_list_command(reply):
+            return None
         if item.get("role") == "assistant" and isinstance(reply, str):
             listing = reply.removeprefix(_DONNA_CLARIFICATION)
             if listing.startswith(tuple(f"{heading}:" for heading in _DONNA_LIST_HEADINGS)):
@@ -2706,8 +2708,9 @@ def _donna_intent(message, history):
     detail = task_id if has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I) else None
     listing = _DONNA_LIST_RE.search(msg)
     source_question = _DONNA_SOURCE_QUESTION_RE.match(msg)
-    ordinal = _DONNA_ORDINAL_RE.fullmatch(msg[source_question.end():]) if source_question else None
-    titles = _donna_provenance_titles(msg, source_question) if not (dispatch or update or detail or listing or ordinal) else []
+    position = _DONNA_ORDINAL_RE.fullmatch(msg[source_question.end():]) if source_question else None
+    ordinal = position if position and _donna_latest_listing(history) is not None else None
+    titles = _donna_provenance_titles(msg, source_question) if not (dispatch or update or detail or listing or position) else []
     previous_user = next((item["content"] for item in reversed(history or [])
                           if item.get("role") == "user" and isinstance(item.get("content"), str)), "")
     references_listing = not source_question or re.fullmatch(

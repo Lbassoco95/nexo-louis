@@ -334,10 +334,11 @@ def test_provenance_asks_for_id_when_ordinal_cannot_be_resolved(tasks):
     tasks.add("Revisar contrato", "pendiente", "chat de prueba")
     listing, _ = core.call_llm("", "", [], "Mis pendientes")
     history = [{"role": "user", "content": "Mis pendientes"}, {"role": "assistant", "content": listing}]
-    for previous, reference in [(history, "número 3"), ([], "el primero"), (history[:1], "el último")]:
-        answer, route = core.call_llm("", "", previous, f"¿De dónde salió {reference}?")
-        assert route == "pendientes"
-        assert "Dime su #ID" in answer
+    answer, route = core.call_llm("", "", history, "¿De dónde salió número 3?")
+    assert route == "pendientes"
+    assert "Dime su #ID" in answer
+    assert not core.is_donna_task_command("¿De dónde salió el primero?", [])
+    assert not core.is_donna_task_command("¿De dónde salió el último?", history[:1])
 
 
 def test_ordinal_uses_listing_refreshed_by_provenance_clarification(tasks):
@@ -353,6 +354,25 @@ def test_ordinal_uses_listing_refreshed_by_provenance_clarification(tasks):
     assert route == "pendientes"
     assert answer.startswith(f"#{new} · ")
     assert "origen nuevo" in answer
+
+
+def test_telegram_ordinal_after_agents_listing_does_not_use_older_tasks(tasks, tmp_path, monkeypatch):
+    bridge = importlib.import_module("telegram-bridge")
+    history_file = tmp_path / "telegram-history.jsonl"
+    monkeypatch.setattr(bridge, "HISTORY_FILE", history_file)
+    monkeypatch.setattr(core, "AGENTS_DIR", tmp_path)
+    (tmp_path / "legal-prueba.md").touch()
+    tasks.add("Revisar contrato", "pendiente", "registro privado")
+    replies = []
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda _token, _chat, text, **_kw: replies.append(text))
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "call_deepseek", lambda *_args: "Respuesta por el flujo normal.")
+    monkeypatch.setattr(core, "call_claude", lambda *_args, **_kw: "Respuesta por el flujo normal.")
+    for text in ("Mis pendientes", "lista agentes", "¿De dónde viene el primero?"):
+        bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
+    assert "Revisar contrato" in replies[0]
+    assert "*Agentes OpenClaw*" in replies[1]
+    assert replies[2] == "Respuesta por el flujo normal."
 
 
 def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_path, monkeypatch):
