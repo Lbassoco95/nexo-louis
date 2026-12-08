@@ -236,6 +236,32 @@ def test_telegram_provenance_wins_over_document_keywords(tasks, tmp_path, monkey
     assert "chat de prueba" in replies[-1]
 
 
+@pytest.mark.parametrize("cited_item", [
+    '"hazme un PDF del contrato"',
+    "lo de hazme un PDF del contrato",
+    '"Contrato. Hazme un PDF"',
+    "«Contrato? Hazme un PDF»",
+    "“Contrato? Hazme un PDF”",
+])
+def test_telegram_provenance_does_not_execute_cited_document_instruction(tasks, tmp_path, monkeypatch, cited_item):
+    bridge = importlib.import_module("telegram-bridge")
+    monkeypatch.setattr(bridge, "HISTORY_FILE", tmp_path / "telegram-history.jsonl")
+    replies = []
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda _token, _chat, text, **_: replies.append(text))
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "generar_documento_directo", lambda *_: pytest.fail("la orden era parte del título"))
+    tasks.add("Contrato", "pendiente", "chat de prueba")
+    text = f"¿De dónde salió {cited_item}?"
+    bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
+    assert len(replies) == 1
+    assert "chat de prueba" in replies[0]
+
+
+def test_split_document_request_after_question_with_quoted_punctuation():
+    question = '¿De dónde salió "Contrato? Hazme un PDF"?'
+    assert core.split_donna_provenance_document(f"{question} Y prepara el informe") == (question, "prepara el informe")
+
+
 @pytest.mark.parametrize("request_text", ["Hazme un PDF", "Genera un documento", "Prepara el informe"])
 @pytest.mark.parametrize("by_id", [True, False])
 def test_telegram_answers_provenance_and_generates_explicit_document(tasks, tmp_path, monkeypatch, request_text, by_id):

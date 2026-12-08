@@ -2563,7 +2563,8 @@ _DONNA_SOURCE_RE = re.compile(
     r"\b(?:de\s+d[oó]nde|origen|fuente|actualizad[ao])\b", re.I)
 _DONNA_SOURCE_QUESTION_RE = re.compile(r"^\s*[¿?]*\s*de\s+d[oó]nde\s+(?:sali[oó]|viene)\b", re.I)
 _DONNA_DOC_REQUEST_RE = re.compile(
-    r"[?!.\n]\s*(?P<request>¡?\s*(?:hazme|g[eé]nera(?:me)?|prepara(?:me)?)\s+"
+    r"""(?P<question>(?:[^?"'«»“”‘’`]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|«[^»]*»|“[^”]*”|‘[^’]*’|`[^`]*`)*\?)"""
+    r"\s*(?:y\s+)?(?P<request>¡?\s*(?:hazme|g[eé]nera(?:me)?|prepara(?:me)?)\s+"
     r"(?:(?:un|el)\s+)?(?:pdf|documento|informe)\b.*)", re.I | re.S,
 )
 
@@ -2657,8 +2658,11 @@ def _donna_intent(message, history):
     update = re.fullmatch(r"(cierra|completa|reabre|cancela|actualiza)\s+(?:pendiente\s+)?#(\d{1,12})(?:\s*:\s*(.+))?", msg, re.I | re.S)
     detail = task_id if has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I) else None
     listing = _DONNA_LIST_RE.search(msg)
-    clarification = has_source and (_DONNA_SOURCE_QUESTION_RE.match(msg) or not needs_doc_sonnet(msg)) and (
-        re.search(r"\b(?:revuelt[ao]s?|hallazgos|pendientes)\b", msg, re.I)
+    source_question = _DONNA_SOURCE_QUESTION_RE.match(msg)
+    document_keywords = needs_doc_sonnet(msg)
+    clarification = has_source and (source_question or not document_keywords) and (
+        (source_question and document_keywords)
+        or re.search(r"\b(?:revuelt[ao]s?|hallazgos|pendientes)\b", msg, re.I)
         or any(_DONNA_LIST_RE.search(item.get("content", "")) for item in (history or [])
                if item.get("role") == "user" and isinstance(item.get("content"), str)))
     return dispatch, update, detail, listing, clarification
@@ -2668,14 +2672,15 @@ def is_donna_task_command(message, history):
     return bool(_donna_capture_parts(message)) or any(_donna_intent(message, history))
 
 
-def split_donna_provenance_document(message, history):
-    if not _DONNA_SOURCE_QUESTION_RE.match(message):
+def split_donna_provenance_document(message):
+    source_question = _DONNA_SOURCE_QUESTION_RE.match(message)
+    if not source_question:
         return None
-    match = _DONNA_DOC_REQUEST_RE.search(message)
+    match = _DONNA_DOC_REQUEST_RE.match(message, source_question.end())
     if match:
-        question = message[:match.start() + 1].strip()
+        question = message[:match.end("question")].strip()
         request = match["request"].strip()
-        if is_donna_task_command(question, history) and needs_doc_sonnet(request):
+        if needs_doc_sonnet(request):
             return question, request
     return None
 

@@ -605,7 +605,7 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
     # proyectos y tareas en kawiil-central) sin perder el hilo entre mensajes.
     history = core.load_history(HISTORY_FILE, max_turns=28)[:-1]
     donna_command = core.is_donna_task_command(user_input, history)
-    combined_request = core.split_donna_provenance_document(user_input, history)
+    combined_request = core.split_donna_provenance_document(user_input)
 
     # Pedido de documento (PDF/PPTX/XLSX): flujo DIRECTO determinístico.
     # No dependemos de tool-calling — Sonnet escribe el contenido, nosotros generamos
