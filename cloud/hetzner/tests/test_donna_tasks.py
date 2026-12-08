@@ -339,6 +339,21 @@ def test_provenance_asks_for_id_when_ordinal_cannot_be_resolved(tasks):
         assert "Dime su #ID" in answer
 
 
+def test_ordinal_uses_listing_refreshed_by_provenance_clarification(tasks):
+    old, _ = tasks.add("Pendiente original", "pendiente", "origen anterior")
+    new, _ = tasks.add("Siguiente pendiente", "pendiente", "origen nuevo")
+    listing, _ = core.call_llm("", "", [], "Mis pendientes")
+    history = [{"role": "user", "content": "Mis pendientes"}, {"role": "assistant", "content": listing}]
+    tasks.update(old, status="hecho")
+    question = "¿De dónde salió eso?"
+    clarification, _ = core.call_llm("", "", history, question)
+    history += [{"role": "user", "content": question}, {"role": "assistant", "content": clarification}]
+    answer, route = core.call_llm("", "", history, "¿De dónde salió el primero?")
+    assert route == "pendientes"
+    assert answer.startswith(f"#{new} · ")
+    assert "origen nuevo" in answer
+
+
 def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_path, monkeypatch):
     bridge = importlib.import_module("telegram-bridge")
     history_file = tmp_path / "telegram-history.jsonl"

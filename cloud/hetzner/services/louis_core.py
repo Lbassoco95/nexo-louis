@@ -2566,6 +2566,10 @@ _DONNA_ORDINAL_RE = re.compile(
     r"\s*(?:el\s+(primero|segundo|tercero|[uú]ltimo)|(?:el|n[uú]mero)\s+(\d{1,12}))\s*\??", re.I,
 )
 _DONNA_LIST_HEADINGS = ("Pendientes y seguimientos registrados", "Backlog de funcionalidades")
+_DONNA_CLARIFICATION = (
+    "No puedo atribuir ni dar por actualizado un punto de la respuesta anterior sin un registro. "
+    "Dime su #ID para ver su origen y última actualización.\n\n"
+)
 _DONNA_QUOTED = (
     r"""«[^»]*»|"(?:[^"\\]|\\.)*"|“[^”]*”|"""
     r"(?<![^\W\d_])'(?:[^'\\]|\\.|(?<=[^\W\d_])'(?=[^\W\d_]))*'(?![^\W\d_])"
@@ -2672,19 +2676,18 @@ def _donna_provenance_titles(msg, source_question):
             if " ".join(row["title"].casefold().split()) == reference]
 
 
-def _donna_ordinal_task_id(ordinal, history):
-    reply = ""
+def _donna_latest_listing(history):
     for item in reversed(history or []):
-        if item.get("role") == "assistant" and not reply:
-            reply = item.get("content") or ""
-        if item.get("role") == "user":
-            if _DONNA_LIST_RE.search(item.get("content") or ""):
-                break
-            reply = ""
-    else:
-        return None
-    if not isinstance(reply, str) or not reply.startswith(tuple(f"{heading}:\n" for heading in _DONNA_LIST_HEADINGS)):
-        return None
+        reply = item.get("content")
+        if item.get("role") == "assistant" and isinstance(reply, str):
+            listing = reply.removeprefix(_DONNA_CLARIFICATION)
+            if listing.startswith(tuple(f"{heading}:" for heading in _DONNA_LIST_HEADINGS)):
+                return listing
+    return None
+
+
+def _donna_ordinal_task_id(ordinal, history):
+    reply = _donna_latest_listing(history) or ""
     ids = re.findall(r"^• #(\d{1,12}) · ", reply, re.M)
     word, number = ordinal.groups()
     if number:
@@ -2781,8 +2784,7 @@ def _donna_route(message, history):
             task = changed
         return donna_tasks.describe(task)
     if clarification and not listing:
-        return ("No puedo atribuir ni dar por actualizado un punto de la respuesta anterior sin un registro. "
-                "Dime su #ID para ver su origen y última actualización.\n\n" + _donna_listing(registry))
+        return _DONNA_CLARIFICATION + _donna_listing(registry)
     msg = message.strip()
     features = bool(re.search(r"\b(?:backlog|funcionalidades)\b", msg, re.I))
     today = registry.clock().astimezone(TZ_CDMX).date()
