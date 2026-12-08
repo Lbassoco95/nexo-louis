@@ -145,8 +145,10 @@ log "Generando $ENV_OUT (consumido por openclaw.service Y telegram-bridge.servic
   echo "OLLAMA_QUALITY_MODEL=${OLLAMA_QUALITY_MODEL:-gpt-oss:20b}"
   # OLLAMA_DEFAULT_MODEL se mantiene por compat; apunta al rápido (chat del día a día).
   echo "OLLAMA_DEFAULT_MODEL=${OLLAMA_FAST_MODEL:-llama3.1:8b}"
-  echo "KAWIIL_AGENTS_URL=http://127.0.0.1:8000"
+  echo "KAWIIL_AGENTS_URL=${KAWIIL_AGENTS_URL:-http://127.0.0.1:8000}"
   [[ -n "${KAWIIL_DISPATCH_TOKEN:-}" ]]   && echo "KAWIIL_DISPATCH_TOKEN=${KAWIIL_DISPATCH_TOKEN}"
+  [[ -n "${KAWIIL_API_TOKEN:-}" ]]        && echo "KAWIIL_API_TOKEN=${KAWIIL_API_TOKEN}"
+  [[ -n "${KAWIIL_ORCHESTRATOR_USER_ID:-}" ]] && echo "KAWIIL_ORCHESTRATOR_USER_ID=${KAWIIL_ORCHESTRATOR_USER_ID}"
   [[ -n "${DEEPSEEK_API_KEY:-}" ]]        && echo "DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}"
   for k in "${KEEP_VARS[@]}"; do
     [[ -n "${KEEP[$k]}" ]] && echo "${k}=${KEEP[$k]}"

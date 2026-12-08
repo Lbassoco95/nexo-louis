@@ -351,13 +351,18 @@ _AGENDA = core.SPACE / "AGENDA.md"
 
 
 def _agenda_open_items(limit=24):
-    """[(hash8, texto)] de los pendientes abiertos '- [ ]' de la AGENDA general."""
+    """Pendientes del registro y checkboxes legados aún no importados."""
+    registry = core._donna_registry()
+    tasks = registry.list()
+    out = [(f"#{task['id']}", f"#{task['id']} · {task['title']} — {task['status']}") for task in tasks[:limit]]
+    if len(out) >= limit:
+        return out
     if not _AGENDA.exists():
-        return []
-    out = []
+        return out
+    imported = {task["title"] for task in registry.list(include_closed=True) if task["legacy_key"]}
     for line in _AGENDA.read_text().splitlines():
         m = re.match(r"^\s*-\s*\[\s*\]\s+(.+)", line)
-        if m:
+        if m and core.donna_tasks.legacy_title(m.group(1)) not in imported:
             out.append((hashlib.md5(line.encode("utf-8")).hexdigest()[:8], m.group(1).strip()))
             if len(out) >= limit:
                 break
@@ -365,12 +370,20 @@ def _agenda_open_items(limit=24):
 
 
 def _agenda_mark_done(h8):
-    """Marca '- [x]' la línea cuyo md5[:8] coincide. Devuelve el texto cerrado o None."""
+    """Cierra por ID o por el hash de un botón anterior."""
+    if h8.startswith("#"):
+        result = core.execute_tool("completar_pendiente", {"texto": h8})
+        return result.removeprefix("OK cerré ") if result.startswith("OK cerré ") else None
     if not _AGENDA.exists():
         return None
     lines = _AGENDA.read_text().splitlines()
     for i, line in enumerate(lines):
         if re.match(r"^\s*-\s*\[\s*\]\s+", line) and hashlib.md5(line.encode("utf-8")).hexdigest()[:8] == h8:
+            title = core.donna_tasks.legacy_title(core.donna_tasks.CHECKBOX.match(line)[2])
+            matches = [task for task in core._donna_registry().list()
+                       if task["legacy_key"] and task["title"] == title]
+            if matches:
+                return _agenda_mark_done(f"#{matches[0]['id']}") if len(matches) == 1 else None
             lines[i] = re.sub(r"\[\s*\]", "[x]", line, count=1)
             _AGENDA.write_text("\n".join(lines) + "\n")
             return re.sub(r"^\s*-\s*\[x\]\s+", "", lines[i]).strip()
@@ -464,7 +477,7 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
 
     text = msg.get("text")
     # Comando directo (sin LLM): panel de pendientes con botones.
-    if text and text.strip().lower() in ("/agenda", "/pendientes", "pendientes", "/tareas", "/hoy"):
+    if text and text.strip().lower() in ("/agenda", "/pendientes", "/tareas", "/hoy"):
         ptxt, pmk = _agenda_panel()
         telegram_send_panel(telegram_token, chat_id, ptxt, pmk)
         return
@@ -591,16 +604,29 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
     # 28 turnos: ventana amplia para sostener tareas multi-paso (alta de clientes,
     # proyectos y tareas en kawiil-central) sin perder el hilo entre mensajes.
     history = core.load_history(HISTORY_FILE, max_turns=28)[:-1]
+    combined_request = core.split_donna_provenance_document(user_input)
+    donna_command = core.is_donna_task_command(combined_request[0] if combined_request else user_input, history)
+    document_requested = bool(combined_request) or core.is_document_request(user_input)
 
     # Pedido de documento (PDF/PPTX/XLSX): flujo DIRECTO determinístico.
     # No dependemos de tool-calling — Sonnet escribe el contenido, nosotros generamos
     # el archivo. Esto garantiza la entrega del documento.
-    if core.needs_doc_sonnet(user_input):
+    if document_requested and (combined_request or not donna_command):
         log.info("→ Documento directo (Sonnet escribe contenido → PDF/PPTX/XLSX)")
+        document_request = user_input
+        provenance = None
+        if combined_request:
+            question, document_request = combined_request
+            if donna_command:
+                provenance, _ = core.call_llm(api_key, system_prompt, history, question, history_file=HISTORY_FILE)
+            history = history + [{"role": "user", "content": question}]
+            if provenance is not None:
+                history.append({"role": "assistant", "content": provenance})
+                telegram_send_message(telegram_token, chat_id, provenance, parse_mode="Markdown")
         response, model_used = core.generar_documento_directo(
-            api_key, system_prompt, history, user_input
+            api_key, system_prompt, history, document_request
         )
-        core.append_history(HISTORY_FILE, "assistant", response)
+        core.append_history(HISTORY_FILE, "assistant", f"{provenance}\n\n{response}" if provenance else response)
         telegram_send_message(telegram_token, chat_id, response, parse_mode="Markdown")
         for content, fname, cap in core.get_pending_files():
             try:
@@ -627,7 +653,7 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
     # Red de seguridad: si Polo pidió un documento y el modelo escribió el contenido
     # como texto largo PERO no llamó generar_documento (no encoló archivo), generamos
     # el PDF aquí mismo de forma determinística. Así nunca queda en "voy a generar".
-    if not pending_files and core.needs_doc_sonnet(user_input) and len(response) > 1200:
+    if not donna_command and not pending_files and document_requested and len(response) > 1200:
         try:
             titulo = (user_input or "documento")[:70].strip().rstrip(".?!")
             pdf = core._generar_pdf(titulo, response, core.AGENT_NAME)
@@ -642,7 +668,8 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
     # encoló nada — el caso "voy a generar los perfiles de puesto" y no regresa. No
     # dependía de que tu mensaje dijera 'PDF'. Lo generamos de verdad por el flujo
     # directo (Sonnet escribe el contenido → archivo) para cerrar el seguimiento.
-    elif not pending_files and _promete_documento(response):
+    elif (not donna_command and not pending_files and not core.is_donna_provenance_question(user_input)
+          and _promete_documento(response)):
         try:
             log.info("→ Louis prometió documento sin entregarlo; generando vía flujo directo")
             doc_resp, _m = core.generar_documento_directo(
@@ -686,7 +713,7 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
 def main():
     log.info("=== Telegram bridge v3 arrancando (louis_core + Markdown fix) ===")
     telegram_token, chat_id = load_credentials()
-    api_key = core.load_anthropic_key()
+    api_key = core.load_chat_anthropic_key()
     log.info(f"Ollama: {core.OLLAMA_BASE} ({core.OLLAMA_MODEL})  |  Claude: {core.CLAUDE_MODEL}")
     log.info("Credenciales cargadas. Entrando a long polling.")
 

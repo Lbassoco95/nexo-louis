@@ -88,6 +88,8 @@ fi
 
 # ── 2) OpenClaw nativo ────────────────────────────────────────
 log "[2/6] Instalando OpenClaw nativo + systemd"
+EXISTING_OPENCLAW_ENV=false
+[[ ! -f /opt/openclaw/openclaw.env ]] || EXISTING_OPENCLAW_ENV=true
 bash openclaw/install.sh
 ok "OpenClaw arriba en localhost:${OPENCLAW_PORT:-3000}"
 
@@ -157,7 +159,7 @@ log "[6b] Copiando servicios (core + bridges + scheduler + gateway + self-update
 mkdir -p /opt/openclaw/scripts /opt/openclaw/scripts/m365 /opt/openclaw/logs
 # TODOS los .py que el runtime importa o ejecuta. Si falta alguno, las tools que
 # dependen de él fallan en silencio (self_update → ImportError; browser_* → error).
-for svc in louis_core.py telegram-bridge.py slack-bridge.py scheduler.py \
+for svc in louis_core.py donna_tasks.py telegram-bridge.py slack-bridge.py scheduler.py \
            openclaw_gateway.py self_update.py browser_runner.py cerebro_kawiil_mcp.py cerebro_calidad.py \
            gather_bridge.py biblioteca.py legal_indexer.py louis_push.py app_auth.py app_artifacts.py patio_yoltik.py; do
   if [[ -f "services/${svc}" ]]; then
@@ -225,7 +227,8 @@ systemctl daemon-reload
 
 # Telegram: arranca si el script existe y hay credencial
 if [[ -f /opt/openclaw/scripts/telegram-bridge.py ]]; then
-  systemctl enable --now telegram-bridge
+  systemctl enable telegram-bridge
+  systemctl restart telegram-bridge
   ok "telegram-bridge activo"
 else
   warn "telegram-bridge unit registrado pero NO arrancado (falta el seed)"
@@ -235,7 +238,8 @@ fi
 # Slack: arranca si el script existe y hay slack.env con tokens
 if [[ -f /opt/openclaw/scripts/slack-bridge.py ]]; then
   if [[ -f /opt/openclaw/credentials/slack.env ]] && grep -qE 'SLACK_BOT_TOKEN="?xoxb' /opt/openclaw/credentials/slack.env 2>/dev/null; then
-    systemctl enable --now slack-bridge
+    systemctl enable slack-bridge
+    systemctl restart slack-bridge
     ok "slack-bridge activo"
   else
     warn "slack-bridge.py presente pero falta /opt/openclaw/credentials/slack.env con SLACK_BOT_TOKEN/SLACK_APP_TOKEN"
@@ -248,7 +252,8 @@ fi
 # Gateway HTTP de Louis — la cara de louis.kawiil.mx (Caddy → 127.0.0.1:3000).
 # Reemplaza al binario oficial de OpenClaw (openclaw.ai responde 403).
 if [[ -f /opt/openclaw/scripts/openclaw_gateway.py ]]; then
-  systemctl enable --now openclaw-gateway
+  systemctl enable openclaw-gateway
+  systemctl restart openclaw-gateway
   if systemctl is-active --quiet openclaw-gateway; then
     ok "openclaw-gateway activo (louis.kawiil.mx → :${OPENCLAW_PORT:-3000})"
   else
@@ -264,7 +269,8 @@ fi
 
 # Scheduler — motor de tareas repetitivas (recordatorios recurrentes + briefing matutino).
 if [[ -f /opt/openclaw/scripts/scheduler.py ]]; then
-  systemctl enable --now scheduler
+  systemctl enable scheduler
+  systemctl restart scheduler
   if systemctl is-active --quiet scheduler; then
     ok "scheduler activo (tareas repetitivas + briefing)"
   else
@@ -357,7 +363,7 @@ if [[ -f scripts/import-legal-agents.sh ]]; then
     || warn "import-legal-agents falló (¿sin acceso a github? continúo)"
 fi
 # Briefing matutino 7:00 CDMX recurrente (lo consume el scheduler)
-if [[ -f scripts/seed-morning-briefing.sh ]]; then
+if ! "$EXISTING_OPENCLAW_ENV" && [[ -f scripts/seed-morning-briefing.sh ]]; then
   bash scripts/seed-morning-briefing.sh && ok "Briefing matutino agendado (7:00 CDMX)" \
     || warn "seed-morning-briefing falló (continúo)"
 fi

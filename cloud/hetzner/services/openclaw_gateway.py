@@ -236,7 +236,7 @@ def _hist_append(role: str, content: str):
 def _chat_worker(rid: str, user_msg: str, history: list):
     res = _RESULTS[rid]
     try:
-        api_key = core.load_anthropic_key()
+        api_key = core.load_chat_anthropic_key()
         sys_prompt = core.load_system_prompt(channel="api")
         # Mismo orden que telegram-bridge: el mensaje entra al historial ANTES de call_llm.
         _hist_append("user", user_msg)
@@ -293,8 +293,8 @@ def _estado_altas_fecha() -> str:
 
 
 _ACTIONS = {
-    "steward_cerrar_sugeridos": (lambda: core.aplicar_cierres_steward("todos los sugeridos"), _estado_steward_fecha),
-    "altas_todas": (lambda: core.aplicar_altas_seguimiento("todas"), _estado_altas_fecha),
+    "steward_cerrar_sugeridos": (lambda: core.aplicar_cierres_steward_resultado("todos los sugeridos"), _estado_steward_fecha),
+    "altas_todas": (lambda: (True, core.aplicar_altas_seguimiento("todas")), _estado_altas_fecha),
 }
 
 
@@ -311,7 +311,9 @@ def _run_notif_action(nid: str, action_id: str):
     fn, fecha_estado = _ACTIONS[action_id]
     if fecha_estado() != _fecha_cdmx(rec["ts"]):
         return 409, {"error": "Esta propuesta ya no está vigente (hay una más reciente). Pídele a la asistente que la repita."}
-    result = str(fn())
+    applied, result = fn()
+    if not applied:
+        return 409, {"error": result}
     louis_push.inbox_set_done(nid, action_id, result)
     return 200, {"ok": True, "result": result}
 
@@ -1191,14 +1193,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "no encontrado"})
             return
 
-        # App móvil: marcar un pendiente de la AGENDA como hecho (misma tool que usa Louis).
+        # App móvil: cerrar exactamente la casilla de la AGENDA que se seleccionó.
         if self.path == "/v1/app/agenda/hecho":
             texto = str(body.get("texto", "")).strip()
             if not texto:
                 self._send_json(400, {"error": "texto requerido"})
                 return
             try:
-                self._send_json(200, {"ok": True, "result": core.execute_tool("completar_pendiente", {"texto": texto})})
+                result = core.close_app_agenda_item(texto)
+                if result is None:
+                    self._send_json(409, {"error": "El pendiente cambió o coincide con varias casillas; actualiza la agenda."})
+                else:
+                    self._send_json(200, {"ok": True, "result": result})
             except Exception as e:
                 log.exception("completar_pendiente falló")
                 self._send_json(500, {"error": str(e)[:200]})
@@ -1231,7 +1237,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             try:
-                api_key = core.load_anthropic_key()
+                api_key = core.load_chat_anthropic_key()
                 sys_prompt = core.load_system_prompt(channel="api")
                 # Mensaje crudo: call_llm maneja prefijos (/sonnet, /oss…) y los limpia internamente.
                 response, model_used = core.call_llm(api_key, sys_prompt, history, user_msg)

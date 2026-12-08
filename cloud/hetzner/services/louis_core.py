@@ -26,6 +26,8 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
+import donna_tasks
+
 # ===== Paths =====
 # En Hetzner systemd corre como polo pero el home está protegido (ProtectSystem=full).
 # Usamos /opt/openclaw cuando exista (caso runtime) y caemos a ~/.openclaw en dev (Mac).
@@ -76,6 +78,8 @@ CLAUDE_HAIKU = "claude-haiku-4-5-20251001"  # chat rápido por default
 CLAUDE_MODEL = CLAUDE_SONNET              # compat (cuando se usa tool use)
 ANTHROPIC_API_BASE = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_AUTH_NOTICE = ("⚠️ Claude no está disponible: no se pudo autenticar con Anthropic. "
+                        "Revisa la configuración de la clave en Hetzner.")
 
 # DeepSeek (provider alterno barato — /deepseek, /ds). Compatible OpenAI chat.
 DEEPSEEK_API_BASE = os.environ.get("DEEPSEEK_API_BASE", "https://api.deepseek.com/chat/completions")
@@ -476,6 +480,13 @@ def load_anthropic_key():
     if not key:
         raise RuntimeError(f"No encontré ANTHROPIC_API_KEY en {ANTHROPIC_ENV_FILE} ni en env")
     return key
+
+
+def load_chat_anthropic_key():
+    try:
+        return load_anthropic_key()
+    except RuntimeError:
+        return ""
 
 
 def load_deepseek_key():
@@ -1197,6 +1208,10 @@ _DEADLINE_RE = re.compile(
     r"\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[áa]bado|domingo)\b)")
 
 
+def _agenda_deadline_label(checkbox_body):
+    return checkbox_body.replace("**", "").strip().strip("*").strip()
+
+
 def _extract_deadlines(agenda_text: str, max_items: int = 12) -> list[str]:
     """Pendientes abiertos '- [ ]' con señal de fecha/hora/vencimiento, ordenados por
     urgencia: vence-hoy/urgente primero, luego los que traen hora, luego el resto."""
@@ -1207,7 +1222,7 @@ def _extract_deadlines(agenda_text: str, max_items: int = 12) -> list[str]:
         if not _DEADLINE_RE.search(line):
             continue
         clean = re.sub(r"^\s*-\s*\[\s*\]\s*", "", line).strip()
-        clean = clean.replace("**", "").strip().strip("*").strip()  # quita negritas markdown
+        clean = _agenda_deadline_label(clean)
         low = clean.lower()
         if "vence hoy" in low or "vence el día de hoy" in low or "urgente" in low or re.search(r"\bhoy\b", low):
             urgentes.append(clean)
@@ -2266,7 +2281,7 @@ def needs_doc_sonnet(user_message: str) -> bool:
 
 def needs_sonnet_auto(user_message: str) -> bool:
     """Ruta Sonnet sin prefijo: escritura memoria, agentes legales o documentos."""
-    return needs_memory_write(user_message) or needs_legal_sonnet(user_message) or needs_doc_sonnet(user_message)
+    return needs_memory_write(user_message) or needs_legal_sonnet(user_message) or is_document_request(user_message)
 
 
 def _memory_write_billing_msg() -> str:
@@ -2462,35 +2477,317 @@ _TASK_QUESTION_GUARD = re.compile(
 )
 
 
-def try_deterministic_task_capture(user_message: str) -> str | None:
-    """Fase 2 — Captura activa. Si el mensaje es una TAREA en lenguaje natural
-    ('recuérdame que…', 'hay que…', 'pendiente: …', 'tengo que…', 'no se me olvide…'),
-    la agrega a AGENDA.md como '- [ ]' al instante y confirma. Sin modelo.
-    Va DESPUÉS de try_deterministic_reminder (recordatorios con hora) y de
-    try_deterministic_memory_write (anota/apunta:). None si no aplica."""
+def _donna_registry():
+    return donna_tasks.Registry(STATE_DIR / "donna-tasks.sqlite3")
+
+
+def _donna_kawiil():
+    local = load_env_file(HOME_OC / "credentials" / "kawiil-agents.env")
+    def setting(name):
+        return (os.environ.get(name) or local.get(name) or "").strip()
+    return donna_tasks.Kawiil(setting("KAWIIL_AGENTS_URL") or "http://127.0.0.1:8000",
+                              setting("KAWIIL_API_TOKEN"), setting("KAWIIL_DISPATCH_TOKEN"),
+                              setting("KAWIIL_ORCHESTRATOR_USER_ID"))
+
+
+def _donna_fields(text, *, update=False):
+    parts = text.split("|")
+    fields = {}
+    names = {"proyecto": "project", "vence": "due", "revisar": "review"}
+    if update:
+        names.update({"estado": "status", "título": "title", "titulo": "title"})
+    for part in parts[1:] if not update else parts:
+        name, sep, value = part.strip().partition(":")
+        if not sep or name.casefold() not in names:
+            raise ValueError(f"No reconocí «{part.strip()}»; usa campos como `revisar: AAAA-MM-DD`.")
+        fields[names[name.casefold()]] = value.strip()
+    return (parts[0].strip(), fields) if not update else fields
+
+
+_DONNA_PRIVATE_NOTICE = "Usa la PWA, Telegram o un DM de Slack desde una cuenta autorizada."
+
+
+def _donna_allowed():
+    return getattr(_TURN, "donna_allowed", True)
+
+
+def _donna_capture_parts(user_message):
     if not user_message:
         return None
     msg = strip_override_prefix(user_message.strip())
     if msg.endswith(("?", "？")):
         return None
-    m = _TASK_CAPTURE_RE.match(msg)
-    if not m:
+    special = re.match(
+        r"^(?:anota\s+(?:esta\s+|una\s+)?|registra\s+(?:una\s+)?)?"
+        r"(funcionalidad|seguimiento)(?:\s*[:,]\s*|\s+)(.+)$", msg, re.I | re.S)
+    explicit_agenda = re.match(r"^(?:anota|apunta|registra)\s+en\s+(?:la\s+)?agenda\s*:\s*(.+)$", msg, re.I | re.S)
+    m = _TASK_CAPTURE_RE.match(msg) or explicit_agenda
+    if not m and not special:
         return None
-    body = (m.group(1) or "").strip().strip(":,.· ").strip()
+    kind = special.group(1).lower() if special else "pendiente"
+    body = (special.group(2) if special else m.group(1)).strip().strip(":,.· ")
     if _TASK_QUESTION_GUARD.match(body):
         return None
     if len(body) < 6 or len(body.split()) < 2:  # exige sustancia, evita falsos positivos
         return None
-    body = _normalizar_clientes(body)
-    fecha = datetime.now(TZ_CDMX).strftime("%Y-%m-%d")
-    result = execute_tool("append_to_memory",
-                          {"filename": "AGENDA.md", "content": f"- [ ] {body}  · [capturado {fecha}]"})
-    if not result.startswith("OK"):
-        return f"⚠️ No pude agregar la tarea: {result}"
-    if "ya estaba" in result:
-        return f"👍 Ya lo tenías en la AGENDA:\n• {body}"
-    return (f"✅ Lo agregué a tu *AGENDA* como pendiente:\n• {body}\n"
-            f"Te doy seguimiento — aparecerá en tu briefing.")
+    return kind, body
+
+
+def try_deterministic_task_capture(user_message: str) -> str | None:
+    """Captura encargos personales explícitos sin depender del modelo."""
+    parsed = _donna_capture_parts(user_message)
+    if not parsed:
+        return None
+    kind, body = parsed
+    if not _donna_allowed():
+        return _DONNA_PRIVATE_NOTICE
+    try:
+        title, fields = _donna_fields(body)
+        history = getattr(_TURN, "history_file", None)
+        channel = history.name.removesuffix("-history.jsonl") if history else "chat"
+        task_id, created = _donna_registry().add(title, kind, f"chat de Donna ({channel})", **fields)
+    except ValueError as exc:
+        return f"No pude registrar el {kind}: {exc}"
+    return f"{'✅ Registré' if created else 'Ya estaba registrado'} {kind} #{task_id}: {title}"
+
+
+_DONNA_LIST_RE = re.compile(
+    r"\b(?:qu[eé]\s+(?:pendientes\b|sabes\s+de\s+los\s+pendientes\b|"
+    r"tengo\s+(?:hoy|pendiente)\b|vence\s+esta\s+semana\b)|"
+    r"(?:resumen|lista|mu[eé]strame|ver)\s+(?:(?:de\s+)?(?:mis|los|las)\s+)?"
+    r"(?:pendientes|seguimientos|funcionalidades)\b)|^(?:(?:mis|los|las)\s+)?"
+    r"(?:pendientes|seguimientos|funcionalidades|backlog)[.!?]*$",
+    re.I,
+)
+_DONNA_SOURCE_RE = re.compile(
+    r"\b(?:de\s+d[oó]nde|origen|fuente|actualizad[ao])\b", re.I)
+_DONNA_SOURCE_QUESTION_RE = re.compile(r"^\s*[¿?]*\s*de\s+d[oó]nde\s+(?:sali[oó]|viene)\b", re.I)
+_DONNA_ORDINAL_RE = re.compile(
+    r"\s*(?:el\s+(primero|segundo|tercero|[uú]ltimo)|(?:el|n[uú]mero)\s+(\d{1,12}))\s*\??", re.I,
+)
+_DONNA_LIST_HEADINGS = ("Pendientes y seguimientos registrados", "Backlog de funcionalidades")
+_DONNA_QUOTED = (
+    r"""«[^»]*»|"(?:[^"\\]|\\.)*"|“[^”]*”|"""
+    r"(?<![^\W\d_])'(?:[^'\\]|\\.|(?<=[^\W\d_])'(?=[^\W\d_]))*'(?![^\W\d_])"
+)
+_DONNA_DOC_REQUEST_RE = re.compile(
+    rf"(?P<question>(?:{_DONNA_QUOTED}|(?!(?:{_DONNA_QUOTED}))[^?\n])*[?\n])"
+    r"\s*(?:y\s+)?(?P<request>¡?\s*(?:hazme|g[eé]nera(?:me)?|prepara(?:me)?|env[ií]a(?:me)?)\s+"
+    r"(?:(?:un|el)\s+)?(?:pdf|documento|informe)\b.*)", re.I | re.S,
+)
+
+
+def _donna_listing(registry, *, features=False, today=None, days=None):
+    rows = registry.list(features=features)
+    if days is not None:
+        end = (today + timedelta(days=days)).isoformat()
+        rows = [row for row in rows if any(value and value <= end for value in (row["due"], row["review"]))]
+    heading = _DONNA_LIST_HEADINGS[bool(features)]
+    shown = rows[:20]
+    if not shown:
+        return f"{heading}: no hay registros abiertos para esta consulta."
+    return (f"{heading}:\n" + "\n".join(f"• {donna_tasks.describe(row)}" for row in shown)
+            + (f"\nMostré {len(shown)} de {len(rows)}." if len(rows) > len(shown) else ""))
+
+
+def _donna_open_legacy_identity(line):
+    match = donna_tasks.CHECKBOX.match(line)
+    if not match or match[1].strip():
+        return None
+    body = match[2]
+    captured = donna_tasks.CAPTURE_DATE.search(body)
+    return donna_tasks.legacy_title(body), captured[1] if captured else None
+
+
+def _donna_legacy_record(registry, lines, index):
+    identity = _donna_open_legacy_identity(lines[index])
+    if identity is None:
+        return None
+    positions = [i for i, line in enumerate(lines) if _donna_open_legacy_identity(line) == identity]
+    candidates = sorted(
+        (task for task in registry.list() if task["legacy_key"] and (task["title"], task["source_date"]) == identity),
+        key=lambda task: task["id"],
+    )
+    if len(candidates) == len(positions):
+        return candidates[positions.index(index)]
+    return None
+
+
+def close_app_agenda_item(text):
+    path = SPACE / "AGENDA.md"
+    if not path.exists():
+        return None
+    lines = path.read_text().splitlines(keepends=True)
+    matches = []
+    for i, line in enumerate(lines):
+        checkbox = donna_tasks.CHECKBOX.match(line)
+        if checkbox and not checkbox[1].strip() and _agenda_deadline_label(checkbox[2]) == text:
+            matches.append(i)
+    if len(matches) != 1:
+        return None
+    index = matches[0]
+    registry = _donna_registry()
+    task = _donna_legacy_record(registry, lines, index)
+    lines[index] = re.sub(r"\[\s*\]", "[x]", lines[index], count=1)
+    path.write_text("".join(lines))
+    if task:
+        registry.update(task["id"], status="hecho")
+    return f"OK cerré: {text}"
+
+
+def _donna_legacy_edit(task, *, title=None, closed=None):
+    if not task["legacy_key"]:
+        return
+    path = SPACE / "AGENDA.md"
+    if not path.exists():
+        return
+    lines = path.read_text().splitlines(keepends=True)
+    matches = []
+    for i, line in enumerate(lines):
+        match = donna_tasks.CHECKBOX.match(line)
+        if match and donna_tasks.legacy_title(match[2]) == task["title"]:
+            matches.append(i)
+    original = int(task["source"].split(":", 1)[1].split()[0]) - 1
+    index = original if original in matches else matches[0] if len(matches) == 1 else None
+    if index is None:
+        return
+    if closed is not None:
+        lines[index] = re.sub(r"\[(?:\s*|[xX])\]", "[x]" if closed else "[ ]", lines[index], count=1)
+    if title is not None:
+        lines[index] = lines[index].replace(task["title"], title, 1)
+    path.write_text("".join(lines))
+
+
+def _donna_provenance_titles(msg, source_question):
+    if not source_question or not _donna_allowed():
+        return []
+    reference = re.sub(r"^lo\s+de\s+", "", msg[source_question.end():].strip().removesuffix("?").strip(), flags=re.I)
+    if re.fullmatch(_DONNA_QUOTED, reference):
+        reference = reference[1:-1]
+    reference = " ".join(reference.casefold().split())
+    if not reference:
+        return []
+    registry = _donna_registry()
+    return [row for features in (False, True) for row in registry.list(features=features, include_closed=True)
+            if " ".join(row["title"].casefold().split()) == reference]
+
+
+def _donna_ordinal_task_id(ordinal, history):
+    reply = ""
+    for item in reversed(history or []):
+        if item.get("role") == "assistant" and not reply:
+            reply = item.get("content") or ""
+        if item.get("role") == "user":
+            if _DONNA_LIST_RE.search(item.get("content") or ""):
+                break
+            reply = ""
+    else:
+        return None
+    if not isinstance(reply, str) or not reply.startswith(tuple(f"{heading}:\n" for heading in _DONNA_LIST_HEADINGS)):
+        return None
+    ids = re.findall(r"^• #(\d{1,12}) · ", reply, re.M)
+    word, number = ordinal.groups()
+    if number:
+        position = int(number)
+    else:
+        position = {"primero": 1, "segundo": 2, "tercero": 3}.get(word.casefold(), len(ids))
+    return int(ids[position - 1]) if 1 <= position <= len(ids) else None
+
+
+def _donna_intent(message, history):
+    msg = (message or "").strip()
+    dispatch = re.fullmatch(r"delega\s+#(\d{1,12})\s+a\s+([^\r\n]+)", msg, re.I)
+    task_id = re.search(r"#(\d{1,12})\b", msg)
+    has_source = _DONNA_SOURCE_RE.search(msg)
+    update = re.fullmatch(r"(cierra|completa|reabre|cancela|actualiza)\s+(?:pendiente\s+)?#(\d{1,12})(?:\s*:\s*(.+))?", msg, re.I | re.S)
+    detail = task_id if has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I) else None
+    listing = _DONNA_LIST_RE.search(msg)
+    source_question = _DONNA_SOURCE_QUESTION_RE.match(msg)
+    ordinal = _DONNA_ORDINAL_RE.fullmatch(msg[source_question.end():]) if source_question else None
+    titles = _donna_provenance_titles(msg, source_question) if not (dispatch or update or detail or listing or ordinal) else []
+    previous_user = next((item["content"] for item in reversed(history or [])
+                          if item.get("role") == "user" and isinstance(item.get("content"), str)), "")
+    references_listing = not source_question or re.fullmatch(
+        r"\s*(?:eso|esto|lo anterior|la lista|(?:los|mis) pendientes)\s*\??", msg[source_question.end():], re.I)
+    clarification = has_source and references_listing and _DONNA_LIST_RE.search(previous_user) and not is_document_request(msg)
+    return dispatch, update, detail, listing, titles, ordinal, clarification
+
+
+def is_donna_task_command(message, history):
+    return bool(_donna_capture_parts(message)) or any(_donna_intent(message, history))
+
+
+def split_donna_provenance_document(message):
+    source_question = _DONNA_SOURCE_QUESTION_RE.match(message)
+    if not source_question:
+        return None
+    match = _DONNA_DOC_REQUEST_RE.match(message, source_question.end())
+    if match:
+        question = message[:match.end("question")].strip()
+        request = match["request"].strip()
+        if needs_doc_sonnet(request):
+            return question, request
+    return None
+
+
+def is_donna_provenance_question(message):
+    return bool(_DONNA_SOURCE_QUESTION_RE.match(message or ""))
+
+
+def is_document_request(message):
+    if is_donna_provenance_question(message):
+        return bool(split_donna_provenance_document(message))
+    return needs_doc_sonnet(message)
+
+
+def _donna_route(message, history):
+    dispatch, update, detail, listing, titles, ordinal, clarification = _donna_intent(message, history)
+    if not (dispatch or update or detail or listing or titles or ordinal or clarification):
+        return None
+    if not _donna_allowed():
+        return _DONNA_PRIVATE_NOTICE
+    if dispatch:
+        try:
+            client = _donna_kawiil()
+        except ValueError as exc:
+            return str(exc)
+        return client.dispatch(_donna_registry(), int(dispatch[1]), dispatch[2].strip())
+    if titles:
+        return "\n".join(donna_tasks.describe(task) for task in titles)
+    registry = _donna_registry()
+    if ordinal:
+        task_id = _donna_ordinal_task_id(ordinal, history)
+        task = registry.get(task_id) if task_id is not None else None
+        if task:
+            return donna_tasks.describe(task)
+        return "No pude identificar ese elemento en el último listado. Dime su #ID para consultar el origen."
+    if update or detail:
+        number = int(update[2] if update else detail[1])
+        task = registry.get(number)
+        if not task:
+            return f"No encontré el registro #{number}."
+        if update:
+            states = {"cierra": "hecho", "completa": "hecho", "reabre": "abierto", "cancela": "cancelado"}
+            verb = update[1].lower()
+            try:
+                fields = ({"status": states[verb]} if verb in states else
+                          _donna_fields(update[3] or "", update=True))
+                changed = registry.update(number, **fields)
+            except ValueError as exc:
+                return str(exc)
+            if task["legacy_key"]:
+                _donna_legacy_edit(task, title=changed["title"] if "title" in fields else None,
+                                   closed=changed["status"] in donna_tasks.FINAL if "status" in fields else None)
+            task = changed
+        return donna_tasks.describe(task)
+    if clarification and not listing:
+        return ("No puedo atribuir ni dar por actualizado un punto de la respuesta anterior sin un registro. "
+                "Dime su #ID para ver su origen y última actualización.\n\n" + _donna_listing(registry))
+    msg = message.strip()
+    features = bool(re.search(r"\b(?:backlog|funcionalidades)\b", msg, re.I))
+    today = registry.clock().astimezone(TZ_CDMX).date()
+    days = 6 - today.weekday() if re.search(r"esta semana", msg, re.I) else 0 if re.search(r"\bhoy\b", msg, re.I) else None
+    return _donna_listing(registry, features=features, today=today, days=days)
 
 
 # ===== Coach personal (Fase 6): bitácora de comidas + avances =====
@@ -2815,22 +3112,22 @@ TOOLS_DEFINITION = [
     },
     {
         "name": "completar_pendiente",
-        "description": "Marca como HECHO (- [x]) un pendiente de AGENDA.md cuando Polo avisa que algo ya se hizo/entregó/envió/quedó (ej. 'ya entregué Vizum', 'ya se mandó la carta de Lupita'). Busca las líneas de pendiente abiertas que coincidan con el texto y las cierra, para que dejen de aparecer en las revisiones. ÚSALO siempre que Polo reporte algo completado — así la AGENDA se mantiene limpia y no te saca temas viejos.",
+        "description": "Marca como hecho un pendiente del registro de Donna cuando Polo confirma que se completó. También cierra la casilla correspondiente si fue importado de AGENDA.md. Usa el #ID cuando lo conozcas.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "texto": {"type": "string", "description": "Palabras clave del pendiente que se completó (ej: 'Vizum CNBV comunicación', 'carta Lupita Correduría'). Se hace match flexible contra las líneas - [ ] de AGENDA."},
+                "texto": {"type": "string", "description": "#ID o título del pendiente que se completó."},
             },
             "required": ["texto"],
         },
     },
     {
         "name": "reemplazar_pendiente",
-        "description": "CORRIGE/ACTUALIZA un pendiente existente de AGENDA.md EDITÁNDOLO en su lugar (no crea líneas nuevas ni 'hojas nuevas'). ÚSALO cuando Polo corrige un dato de algo ya anotado (ej. 'Casandra no es de Habib, es RPC de Fernando', 'el cliente es Joshui no Dazon', cambia un responsable/fecha). Busca la línea que coincida con `viejo` y la reemplaza COMPLETA por `nuevo`. Así no se duplica ni se contradice la AGENDA. Si necesitas AGREGAR algo nuevo usa append_to_memory; si algo se completó usa completar_pendiente.",
+        "description": "Corrige el título de un pendiente existente de Donna sin duplicarlo. Usa el #ID cuando lo conozcas. Para marcarlo hecho usa completar_pendiente.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "viejo": {"type": "string", "description": "Palabras clave de la línea EXISTENTE a corregir (match flexible contra las líneas de AGENDA). Ej: 'Casandra Habib'."},
+                "viejo": {"type": "string", "description": "#ID o título anterior del pendiente."},
                 "nuevo": {"type": "string", "description": "El texto COMPLETO que debe quedar en esa línea (sin el '- [ ]', se conserva el estado de la casilla). Ej: 'Casandra — RPC a cargo de Fernando (vence 5-jun)'."},
             },
             "required": ["viejo", "nuevo"],
@@ -8202,7 +8499,7 @@ def _distill_save_state(today: str, resumen: str):
 def _distill_collect_today(today: str, max_chars: int = 18000) -> str:
     """Junta los turnos de HOY (telegram+slack+app) en un transcript para destilar."""
     turns = []
-    for fname in ("telegram-history.jsonl", "slack-history.jsonl", "app-history.jsonl"):
+    for fname in ("telegram-history.jsonl", "slack-public-history.jsonl", "app-history.jsonl"):
         p = SPACE / fname
         if not p.exists():
             continue
@@ -8413,12 +8710,13 @@ def _steward_fechas_pasadas(texto: str, today) -> list:
     return sorted(out.items())
 
 
-def _steward_open_items(today) -> list:
-    path = SPACE / "AGENDA.md"
-    if not path.exists():
-        return []
+def _steward_checkbox_key(line):
+    return re.sub(r"^(\s*-\s*\[)(?:\s*|[xX])(\])", r"\1 \2", line)
+
+
+def _steward_open_items(today, lines) -> list:
     items = []
-    for line in path.read_text().splitlines():
+    for index, line in enumerate(lines):
         if not _STEWARD_OPEN_RE.match(line):
             continue
         m = _STEWARD_AGE_RE.search(line)
@@ -8430,7 +8728,7 @@ def _steward_open_items(today) -> list:
                 pass
         texto = _STEWARD_AGE_RE.sub("", _STEWARD_OPEN_RE.sub("", line)).replace("**", "")
         texto = re.sub(r"\s*·\s*$", "", texto.strip()).strip()
-        items.append({"line": line.strip(), "texto": texto, "edad": edad,
+        items.append({"line": line, "index": index, "texto": texto, "edad": edad,
                       "pasadas": _steward_fechas_pasadas(texto, today),
                       "regulatorio": bool(REGULATORY_RE.search(texto))})
     items.sort(key=lambda it: -(it["edad"] if it["edad"] is not None else -1))
@@ -8497,7 +8795,9 @@ def run_agenda_steward(force: bool = False) -> str:
         return "(steward ya corrió hoy)"
 
     sellados = _steward_stamp_undated(today_s)
-    items = _steward_open_items(today)
+    agenda = SPACE / "AGENDA.md"
+    lines = agenda.read_text().splitlines() if agenda.exists() else []
+    items = _steward_open_items(today, lines)
     if not items:
         _steward_save_state({"date": today_s, "items": {}, "sugeridos": []})
         return "(steward: AGENDA sin pendientes abiertos)"
@@ -8557,6 +8857,8 @@ def run_agenda_steward(force: bool = False) -> str:
     _steward_save_state({
         "date": today_s,
         "items": {str(i): it["line"] for i, it in enumerate(items, 1)},
+        "indices": {str(i): it["index"] for i, it in enumerate(items, 1)},
+        "snapshot": [_steward_checkbox_key(line) for line in lines],
         "sugeridos": sugeridos,
     })
 
@@ -8597,40 +8899,70 @@ def run_agenda_steward(force: bool = False) -> str:
 
 
 def aplicar_cierres_steward(seleccion: str) -> str:
+    return aplicar_cierres_steward_resultado(seleccion)[1]
+
+
+def aplicar_cierres_steward_resultado(seleccion: str) -> tuple[bool, str]:
     """Aplica la propuesta del steward tras el OK de Polo. `seleccion` = «todos los
     sugeridos» o números («3, 5 y 7»). Mueve los pendientes a AGENDA-ARCHIVO.md
     (con respaldo de AGENDA.md) en vez de borrarlos."""
     estado = _steward_load_state()
     items = estado.get("items") or {}
     if not items:
-        return "No tengo una propuesta de cierre vigente. Se genera cada mañana en el seguimiento diario."
+        return False, "No tengo una propuesta de cierre vigente. Se genera cada mañana en el seguimiento diario."
     if re.search(r"(?i)sugeridos", seleccion):
         nums = [str(n) for n in estado.get("sugeridos", [])]
     else:
         nums = re.findall(r"\d+", seleccion)
-    lineas = [items[n] for n in nums if n in items]
-    if not lineas:
-        return "Ninguno de esos números está en la propuesta de hoy."
+    seleccionados = set(nums).intersection(items)
+    if not seleccionados:
+        return False, "Ninguno de esos números está en la propuesta de hoy."
     path = SPACE / "AGENDA.md"
     if not path.exists():
-        return "AGENDA.md no existe."
+        return False, "AGENDA.md no existe."
     actuales = path.read_text().splitlines()
-    quitar = {l.strip() for l in lineas}
-    quedan = [l for l in actuales if l.strip() not in quitar]
-    movidos = [l.strip() for l in actuales if l.strip() in quitar]
+
+    snapshot = estado.get("snapshot")
+    current = [_steward_checkbox_key(line) for line in actuales]
+    indices = estado.get("indices", {})
+    moving = {}
+    for number in seleccionados:
+        key = _steward_checkbox_key(items[number])
+        index = indices.get(number)
+        if snapshot != current or index is None:
+            previous = snapshot if snapshot is not None else [_steward_checkbox_key(line) for line in items.values()]
+            if previous.count(key) != 1 or current.count(key) > 1:
+                return False, "La propuesta ya no identifica una sola casilla; vuelve a generar el seguimiento antes de cerrar."
+            if key not in current:
+                continue
+            index = current.index(key)
+        if current[index] == key and _STEWARD_OPEN_RE.match(actuales[index]):
+            moving[index] = number
+    quedan = [line for i, line in enumerate(actuales) if i not in moving]
+    movidos = [actuales[i].strip() for i in sorted(moving)]
     if not movidos:
-        return "Esos pendientes ya no están en la AGENDA (¿ya los cerraste?)."
+        return False, "Esos pendientes ya no están en la AGENDA (¿ya los cerraste?)."
+    registry = _donna_registry()
+    records = [_donna_legacy_record(registry, actuales, index) for index in moving]
     _steward_backup(path)
     path.write_text("\n".join(quedan) + "\n")
     fecha = datetime.now(TZ_CDMX).strftime("%Y-%m-%d")
     with (SPACE / STEWARD_ARCHIVO).open("a") as f:
         for l in movidos:
             f.write(_STEWARD_OPEN_RE.sub("- [x] ", l) + f"  · [archivado {fecha}]\n")
+    for task in records:
+        if task:
+            registry.update(task["id"], status="hecho")
     # Lo ya aplicado no se vuelve a ofrecer.
-    estado["items"] = {k: v for k, v in items.items() if v.strip() not in quitar}
+    estado["items"] = {k: v for k, v in items.items() if k not in moving.values()}
+    if snapshot == current:
+        estado["snapshot"] = [_steward_checkbox_key(line) for line in quedan]
+        estado["indices"] = {
+            k: indices[k] - sum(index < indices[k] for index in moving) for k in estado["items"]
+        }
     estado["sugeridos"] = [n for n in estado.get("sugeridos", []) if str(n) in estado["items"]]
     _steward_save_state(estado)
-    return (f"✅ Archivé {len(movidos)} pendiente(s) en {STEWARD_ARCHIVO} (AGENDA respaldada). "
+    return True, (f"✅ Archivé {len(movidos)} pendiente(s) en {STEWARD_ARCHIVO} (AGENDA respaldada). "
             f"Quedan {sum(1 for l in quedan if _STEWARD_OPEN_RE.match(l))} abiertos.")
 
 
@@ -9099,6 +9431,11 @@ MEXICANIZE_DOCTRINE = (
 
 def execute_tool(name: str, args: dict) -> str:
     """Ejecuta un tool y devuelve resultado como string."""
+    if not _donna_allowed():
+        if name in ("completar_pendiente", "reemplazar_pendiente"):
+            return _DONNA_PRIVATE_NOTICE
+        if name in ("read_memory", "write_memory", "append_to_memory") and args.get("filename") not in (*MEMORY_FILES, "JOURNAL.md"):
+            return _DONNA_PRIVATE_NOTICE
     try:
         if name == "read_memory":
             path = SPACE / args["filename"]
@@ -9133,6 +9470,24 @@ def execute_tool(name: str, args: dict) -> str:
         elif name == "zona_horaria":
             return _zona_horaria_tool(args.get("accion", "consultar"), args.get("zona", ""))
         elif name == "completar_pendiente":
+            registry = _donna_registry()
+            requested = (args.get("texto") or "").strip()
+            match_id = re.fullmatch(r"#(\d{1,12})", requested)
+            if match_id:
+                task = registry.get(int(match_id[1]))
+                matches = [task] if task else []
+            else:
+                matches = registry.match_title(requested)
+            if len(matches) > 1:
+                return "Hay varios pendientes que coinciden; indica el #ID: " + ", ".join(
+                    f"#{task['id']} {task['title']}" for task in matches)
+            if matches:
+                task = matches[0]
+                _donna_legacy_edit(task, closed=True)
+                registry.update(task["id"], status="hecho")
+                return f"OK cerré #{task['id']}: {task['title']}"
+            if match_id:
+                return f"No encontré el registro #{match_id[1]}."
             path = SPACE / "AGENDA.md"
             if not path.exists():
                 return "(AGENDA.md no existe)"
@@ -9157,6 +9512,21 @@ def execute_tool(name: str, args: dict) -> str:
             listado = "\n".join(f"  ✓ {c}" for c in cerradas)
             return f"OK cerré {len(cerradas)} pendiente(s):\n{listado}"
         elif name == "reemplazar_pendiente":
+            registry = _donna_registry()
+            requested = (args.get("viejo") or "").strip()
+            match_id = re.fullmatch(r"#(\d{1,12})", requested)
+            task = registry.get(int(match_id[1])) if match_id else None
+            matches = ([task] if task else []) if match_id else registry.match_title(requested)
+            if len(matches) > 1:
+                return "Hay varios pendientes que coinciden; indica el #ID."
+            if matches:
+                task = matches[0]
+                title = re.sub(r"^\s*-\s*\[[ xX]\]\s+|^\s*-\s+", "", args.get("nuevo") or "").strip()
+                updated = registry.update(task["id"], title=title)
+                _donna_legacy_edit(task, title=updated["title"])
+                return f"OK corregí #{task['id']}: {updated['title']}"
+            if match_id:
+                return f"No encontré el registro #{match_id[1]}."
             path = SPACE / "AGENDA.md"
             if not path.exists():
                 return "(AGENDA.md no existe)"
@@ -9583,6 +9953,8 @@ def call_haiku(api_key: str, system_prompt: str, history: list, user_message: st
                max_tokens: int = 2048, timeout: int = 60) -> str:
     """Llama Haiku SIN tools — para chat rápido. ~1-3s. `max_tokens`/`timeout` suben
     para trabajos largos (resúmenes de Slack); los defaults no cambian el comportamiento."""
+    if not api_key:
+        return ANTHROPIC_AUTH_NOTICE
     messages = []
     for h in history:
         if h["role"] in ("user", "assistant") and isinstance(h["content"], str) and h["content"].strip():
@@ -9616,6 +9988,8 @@ def call_haiku(api_key: str, system_prompt: str, history: list, user_message: st
     try:
         resp = http_post_json(ANTHROPIC_API_BASE, headers, body, timeout=timeout)
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return ANTHROPIC_AUTH_NOTICE
         err_body = getattr(e, "body", "") or ""
         log.error(f"Haiku falló — code={e.code} body={err_body[:500]}")
         # Fallback a Sonnet si el modelo fue rechazado
@@ -9626,6 +10000,8 @@ def call_haiku(api_key: str, system_prompt: str, history: list, user_message: st
             try:
                 resp = http_post_json(ANTHROPIC_API_BASE, headers, body, timeout=timeout)
             except urllib.error.HTTPError as e2:
+                if e2.code == 401:
+                    return ANTHROPIC_AUTH_NOTICE
                 err_body2 = getattr(e2, "body", "") or ""
                 return f"(Haiku→Sonnet fallback falló: HTTP {e2.code}: {err_body2[:200]})"
             except Exception as e2:
@@ -9854,6 +10230,8 @@ def call_claude(api_key: str, system_prompt: str, history: list, user_message: s
     # Construye mensajes colapsando consecutivos del mismo rol.
     # Anthropic rechaza con 400 si hay dos "user" o dos "assistant" seguidos
     # (puede pasar cuando el bridge escribe historial duplicado).
+    if not api_key:
+        return ANTHROPIC_AUTH_NOTICE
     raw_msgs = []
     for h in history:
         if h["role"] in ("user", "assistant") and isinstance(h["content"], str) and h["content"].strip():
@@ -9894,7 +10272,7 @@ def call_claude(api_key: str, system_prompt: str, history: list, user_message: s
     # Pedido de documento (PDF/PPTX/XLSX): forzar uso de tool en el 1er turno.
     # Solo con Sonnet (con Haiku el tool_choice forzado devolvía contenido vacío).
     # Evita que Sonnet diga 'genero el dictamen ahora' sin llamar la tool.
-    _force_doc = needs_doc_sonnet(user_message or "") and model == CLAUDE_SONNET
+    _force_doc = is_document_request(user_message) and model == CLAUDE_SONNET
     # PROMPT CACHING: tools + system son idénticos entre llamadas y entre las 8
     # vueltas del loop. Cachearlos reduce el input ~90% (cache_read ≈ 10% del
     # precio normal). Sin esto, cada vuelta re-paga el system prompt gigante +
@@ -9936,6 +10314,8 @@ def call_claude(api_key: str, system_prompt: str, history: list, user_message: s
         try:
             resp = http_post_json(ANTHROPIC_API_BASE, headers, body, timeout=180)
         except Exception as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code == 401:
+                return ANTHROPIC_AUTH_NOTICE
             detalle = (getattr(e, "body", "") or "")[:600]
             log.exception("Anthropic API falló: %s", detalle)
             return f"(error llamando a Claude: {e}" + (f" — {detalle}" if detalle else "") + ")"
@@ -10027,12 +10407,19 @@ def call_llm(
     history: list,
     user_message: str,
     history_file: Path | None = None,
+    *,
+    donna_allowed: bool = True,
 ) -> tuple:
     """Punto de entrada único (Telegram, Slack, app, API). Enruta con `_call_llm_impl` y después verifica que
     las cifras de Kawiil Central de la respuesta vengan de una consulta real (ver guard_unverified_business_data).
     Returns: (response, model_used)."""
-    _TURN.ok, _TURN.failed = [], []
-    response, model_used = _call_llm_impl(api_key, system_prompt, history, user_message, history_file=history_file)
+    _TURN.ok, _TURN.failed, _TURN.history_file = [], [], history_file
+    previous_permission = _donna_allowed()
+    _TURN.donna_allowed = donna_allowed
+    try:
+        response, model_used = _call_llm_impl(api_key, system_prompt, history, user_message, history_file=history_file)
+    finally:
+        _TURN.donna_allowed = previous_permission
     try:
         response = guard_unverified_business_data(
             response, list(getattr(_TURN, "ok", [])), list(getattr(_TURN, "failed", [])))
@@ -10066,6 +10453,16 @@ def _call_llm_impl(
         _mark_last_route("recordatorio-directo")
         return det_rem, "recordatorio-directo"
 
+    donna_answer = _donna_route(user_message, history)
+    if donna_answer is not None:
+        _mark_last_route("pendientes")
+        return donna_answer, "pendientes"
+
+    det_task = try_deterministic_task_capture(user_message)
+    if det_task is not None:
+        _mark_last_route("tarea-directa")
+        return det_task, "tarea-directa"
+
     # Aprendizaje a prueba de fallos: "anota en AGENDA: …" se guarda directo,
     # sin gastar créditos y aunque Anthropic esté sin saldo.
     det_mem = try_deterministic_memory_write(user_message, strict=True)
@@ -10073,17 +10470,12 @@ def _call_llm_impl(
         _mark_last_route("memoria-directa")
         return det_mem, "memoria-directa"
 
-    # Captura activa (Fase 2): tarea en lenguaje natural ("hay que…", "pendiente: …",
-    # "recuérdame que …" sin hora) → la registra en AGENDA al instante y confirma.
-    det_task = try_deterministic_task_capture(user_message)
-    if det_task is not None:
-        _mark_last_route("tarea-directa")
-        return det_task, "tarea-directa"
-
     # Respuesta al seguimiento diario: «cierra 3, 5» / «cierra todos los sugeridos».
     m_cierre = re.match(r"(?i)^\s*cierra(?:r)?\s+(?:los\s+)?(?:pendientes?\s+)?"
                         r"(todos\s+los\s+sugeridos|\d[\d,\sy]*)\s*$", user_message or "")
     if m_cierre:
+        if not _donna_allowed():
+            return _DONNA_PRIVATE_NOTICE, "pendientes"
         _mark_last_route("cierre-steward")
         return aplicar_cierres_steward(m_cierre.group(1)), "cierre-steward"
 
@@ -10183,6 +10575,8 @@ def _call_llm_impl(
                 hk = call_haiku(load_anthropic_key(), ds_system, history, user_message, max_tokens=1024, timeout=45)
             except Exception as e:
                 log.warning(f"Haiku de respaldo falló ({e})")
+        if hk == ANTHROPIC_AUTH_NOTICE:
+            return _anthropic_auth_fallback(user_message, use_deepseek=False)
         if hk and hk.strip() and not hk.lstrip().startswith(("(error", "(sin respuesta", "(respuesta vac")):
             _mark_last_route("haiku-fallback")
             return hk, "haiku-fallback"
@@ -10210,7 +10604,8 @@ def _call_llm_impl(
     if msg.startswith(HAIKU_FORCE_PREFIXES):
         log.info(f"→ Haiku ({CLAUDE_HAIKU}) — override /haiku")
         cleaned = strip_override_prefix(user_message)
-        return _call_claude_with_billing_check(call_haiku, api_key, system_prompt, history, cleaned), "haiku"
+        response = _call_claude_with_billing_check(call_haiku, api_key, system_prompt, history, cleaned)
+        return _anthropic_auth_fallback(cleaned) if response == ANTHROPIC_AUTH_NOTICE else (response, "haiku")
 
     # Análisis / búsqueda / datos / tools → Claude con tools.
     # CONTROL DE COSTO: Sonnet (caro) SOLO para lo pesado — prefijo explícito
@@ -10218,18 +10613,20 @@ def _call_llm_impl(
     # Todo lo demás que necesite tools (correos, recordatorios, kawiil-central,
     # browser, memoria) corre en HAIKU, que soporta tool-use y cuesta ≈1/3.
     if needs_claude(user_message) or needs_sonnet_auto(user_message) or needs_tools(user_message):
-        usa_sonnet = needs_claude(user_message) or needs_legal_sonnet(user_message) or needs_doc_sonnet(user_message)
+        usa_sonnet = needs_claude(user_message) or needs_legal_sonnet(user_message) or is_document_request(user_message)
         modelo_tools = CLAUDE_SONNET if usa_sonnet else CLAUDE_HAIKU
         reason = (
             "prefijo /sonnet" if needs_claude(user_message) else
             "dictamen legal" if needs_legal_sonnet(user_message) else
-            "documento PDF/PPTX/XLSX" if needs_doc_sonnet(user_message) else
+            "documento PDF/PPTX/XLSX" if is_document_request(user_message) else
             "escritura memoria" if needs_memory_write(user_message) else
             "herramienta/datos"
         )
         log.info(f"→ {'Sonnet' if usa_sonnet else 'Haiku'} ({modelo_tools}) con tools — {reason}")
         cleaned = strip_override_prefix(user_message)
         response = call_claude(api_key, system_prompt, history, cleaned, model=modelo_tools) or ""
+        if response == ANTHROPIC_AUTH_NOTICE:
+            return _anthropic_auth_fallback(cleaned)
         if _is_billing_error(response):
             # Sin créditos: si era una nota de memoria, sálvala en local para no perder el aprendizaje.
             if needs_memory_write(user_message):
@@ -10249,6 +10646,29 @@ def _call_llm_impl(
 
     # Default: conversación fluida → DeepSeek
     return _deepseek_route("chat default")
+
+
+def _anthropic_auth_fallback(message, *, use_deepseek=True):
+    if needs_operational_context(message):
+        if not _donna_allowed():
+            return f"{ANTHROPIC_AUTH_NOTICE}\n\n{_DONNA_PRIVATE_NOTICE}", "pendientes-fallback"
+        local = _donna_listing(_donna_registry())
+        return f"{ANTHROPIC_AUTH_NOTICE}\n\n{local}", "pendientes-fallback"
+    if use_deepseek:
+        try:
+            answer = call_deepseek(
+                "Responde en español. No tienes herramientas ni datos operativos. "
+                "No afirmes haber consultado datos o realizado acciones. "
+                "Da únicamente orientación general o explica qué no se puede verificar.",
+                [], message,
+            )
+        except Exception:
+            answer = None
+        if answer and answer.strip() and not answer.lstrip().startswith(("(error", "(sin respuesta", "(respuesta vac")):
+            return (f"{ANTHROPIC_AUTH_NOTICE}\n\n"
+                    f"Respuesta de DeepSeek sin herramientas ni acceso a los datos:\n{answer}", "deepseek-auth-fallback")
+    return (f"{ANTHROPIC_AUTH_NOTICE}\n\nNo pude verificar ni completar esta solicitud. "
+            "Puedes consultar el registro local con «mis pendientes».", "claude-auth-fallback")
 
 
 def _is_billing_error(text: str) -> bool:

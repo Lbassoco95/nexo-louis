@@ -50,7 +50,8 @@ else:
     HOME_OC = HOME / ".openclaw"
 SPACE = HOME_OC / "spaces" / "general"
 CREDS_SLACK = HOME_OC / "credentials" / "slack.env"
-HISTORY_FILE = SPACE / "slack-history.jsonl"
+PUBLIC_HISTORY = SPACE / "slack-public-history.jsonl"
+PRIVATE_HISTORY = SPACE / "slack-private-history.jsonl"
 LOG_DIR = HOME_OC / "logs"
 LOG_FILE = LOG_DIR / "slack-bridge.log"
 
@@ -75,7 +76,8 @@ def load_credentials():
         )
         sys.exit(1)
     allowed_users = [
-        u.strip() for u in (creds.get("SLACK_ALLOWED_USERS") or "").split(",") if u.strip()
+        u.strip() for u in (os.environ.get("SLACK_ALLOWED_USERS", creds.get("SLACK_ALLOWED_USERS", ""))).split(",")
+        if u.strip()
     ]
     return bot_token, app_token, allowed_users
 
@@ -83,7 +85,7 @@ def load_credentials():
 def main():
     log.info("=== Slack bridge v1 arrancando (Socket Mode + louis_core) ===")
     bot_token, app_token, allowed_users = load_credentials()
-    api_key = core.load_anthropic_key()
+    api_key = core.load_chat_anthropic_key()
     log.info(f"Ollama: {core.OLLAMA_BASE} ({core.OLLAMA_MODEL})  |  Claude: {core.CLAUDE_MODEL}")
     if allowed_users:
         log.info(f"Whitelist usuarios: {allowed_users}")
@@ -107,7 +109,7 @@ def main():
         with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
             f.write(resp.read())
 
-    def _process_file(slack_file: dict, prompt_text: str) -> str:
+    def _process_file(slack_file: dict, prompt_text: str, *, donna_allowed: bool = False) -> str:
         """Procesa un archivo de Slack — imagen → vision, audio → whisper."""
         url = slack_file.get("url_private_download") or slack_file.get("url_private")
         mimetype = (slack_file.get("mimetype") or "").lower()
@@ -160,14 +162,14 @@ def main():
                 composed = (prompt_text + "\n\n" if prompt_text else "") + f"Transcripción del audio: {transcript}"
                 # Procesar con Haiku (o Claude si tiene tools)
                 sys_prompt = core.load_system_prompt(channel="slack")
-                resp, _ = core.call_llm(api_key, sys_prompt, [], composed)
+                resp, _ = core.call_llm(api_key, sys_prompt, [], composed, donna_allowed=donna_allowed)
                 return f"📝 *Te escuché:* «{transcript}»\n\n{resp}"
             else:
                 return f"(archivo {slack_file.get('name','?')} tipo {mimetype} aún no se procesa)"
         finally:
             tmp_path.unlink(missing_ok=True)
 
-    def _handle(text: str, user: str, channel: str, thread_ts: str = None) -> str:
+    def _handle(text: str, user: str, channel: str, *, is_dm: bool = False) -> str:
         """Procesa el texto y devuelve respuesta formateada para Slack."""
         if not text or not text.strip():
             return None
@@ -176,8 +178,10 @@ def main():
             text = text.replace(f"<@{bot_user_id}>", "").strip()
 
         # Historia: agregamos el mensaje crudo (texto del usuario)
-        core.append_history(HISTORY_FILE, "user", text)
-        history = core.load_history(HISTORY_FILE, max_turns=16)[:-1]
+        donna_allowed = is_dm and user in allowed_users
+        history_file = PRIVATE_HISTORY if donna_allowed else PUBLIC_HISTORY
+        core.append_history(history_file, "user", text)
+        history = core.load_history(history_file, max_turns=16)[:-1]
 
         system_prompt = core.load_system_prompt(channel="slack")
         # Pequeño hint para el LLM sobre el contexto Slack
@@ -189,10 +193,11 @@ def main():
         system_prompt = system_prompt + ctx_hint
 
         response, model_used = core.call_llm(
-            api_key, system_prompt, history, text, history_file=HISTORY_FILE
+            api_key, system_prompt, history, text, history_file=history_file,
+            donna_allowed=donna_allowed,
         )
         log.info(f"← {model_used} respondió a {user} en {channel} ({len(response)} chars)")
-        core.append_history(HISTORY_FILE, "assistant", response)
+        core.append_history(history_file, "assistant", response)
         return core.format_for_slack(response)
 
     def _allowed(user: str) -> bool:
@@ -220,7 +225,7 @@ def main():
                     if resp:
                         say(text=core.format_for_slack(resp), thread_ts=thread_ts, mrkdwn=True)
                 return
-            response = _handle(text, user, channel, thread_ts)
+            response = _handle(text, user, channel)
             if response:
                 say(text=response, thread_ts=thread_ts, mrkdwn=True)
         except Exception as e:
@@ -251,11 +256,11 @@ def main():
         try:
             if files:
                 for f in files:
-                    resp = _process_file(f, text)
+                    resp = _process_file(f, text, donna_allowed=user in allowed_users)
                     if resp:
                         say(text=core.format_for_slack(resp), mrkdwn=True)
                 return
-            response = _handle(text, user, channel)
+            response = _handle(text, user, channel, is_dm=True)
             if response:
                 say(text=response, mrkdwn=True)
         except Exception as e:

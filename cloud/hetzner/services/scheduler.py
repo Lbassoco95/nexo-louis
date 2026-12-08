@@ -371,6 +371,21 @@ def tick():
         write_queue(to_keep)
 
 
+def tick_donna(now=None):
+    registry = core._donna_registry()
+    try:
+        core._donna_kawiil().poll(registry)
+    except ValueError as exc:
+        log.warning("Configuración de Kawiil inválida: %s", exc)
+    today = (now or datetime.now(TZ_CDMX)).date()
+    for index, (task_id, event, message) in enumerate(registry.notifications(today)):
+        if index >= 5:
+            break
+        if not send_telegram(message):
+            break
+        registry.mark_notified(task_id, event)
+
+
 def main():
     log.info("=== louis-scheduler arrancando ===")
     log.info(f"Queue: {QUEUE_FILE}")
@@ -381,6 +396,11 @@ def main():
             tick()
         except Exception as e:
             log.exception(f"Tick falló: {e}")
+
+        try:
+            tick_donna()
+        except Exception:
+            log.exception("Tick de pendientes Donna falló")
 
         tick_count += 1
 

@@ -72,8 +72,7 @@ fi
 # 7) kawiil-agents container
 if docker compose ps --format '{{.Service}}\t{{.State}}' 2>/dev/null | grep -E '^kawiil-agents\s+running' >/dev/null; then
   ok "kawiil-agents container running"
-  if curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 \
-     || curl -fsS http://127.0.0.1:8000/api/agents >/dev/null 2>&1; then
+  if curl -fsS http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
     ok "kawiil-agents responde en 127.0.0.1:8000"
   else
     nope "kawiil-agents NO responde en 127.0.0.1:8000"
