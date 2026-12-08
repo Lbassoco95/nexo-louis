@@ -8415,7 +8415,7 @@ def _distill_save_state(today: str, resumen: str):
 def _distill_collect_today(today: str, max_chars: int = 18000) -> str:
     """Junta los turnos de HOY (telegram+slack+app) en un transcript para destilar."""
     turns = []
-    for fname in ("telegram-history.jsonl", "slack-history.jsonl", "slack-public-history.jsonl", "app-history.jsonl"):
+    for fname in ("telegram-history.jsonl", "slack-public-history.jsonl", "app-history.jsonl"):
         p = SPACE / fname
         if not p.exists():
             continue
@@ -9342,9 +9342,12 @@ MEXICANIZE_DOCTRINE = (
 
 
 def execute_tool(name: str, args: dict) -> str:
-    if name in ("completar_pendiente", "reemplazar_pendiente") and not _donna_allowed():
-        return _DONNA_PRIVATE_NOTICE
     """Ejecuta un tool y devuelve resultado como string."""
+    if not _donna_allowed():
+        if name in ("completar_pendiente", "reemplazar_pendiente"):
+            return _DONNA_PRIVATE_NOTICE
+        if name in ("read_memory", "write_memory", "append_to_memory") and args.get("filename") not in (*MEMORY_FILES, "JOURNAL.md"):
+            return _DONNA_PRIVATE_NOTICE
     try:
         if name == "read_memory":
             path = SPACE / args["filename"]

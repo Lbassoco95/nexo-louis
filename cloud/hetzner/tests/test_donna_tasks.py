@@ -1,8 +1,10 @@
 import importlib
 import json
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
@@ -355,6 +357,108 @@ def test_untrusted_slack_cannot_access_registry(tasks, monkeypatch, message):
     monkeypatch.setattr(core, "_donna_registry", forbidden)
     answer, _ = core.call_llm("", "", [], message, donna_allowed=False)
     assert answer == core._DONNA_PRIVATE_NOTICE
+
+
+def test_slack_registry_requires_allowlisted_dm_on_text_and_audio(tasks, tmp_path, monkeypatch):
+    events = {}
+    app = SimpleNamespace(client=SimpleNamespace(auth_test=lambda: {"user_id": "BOT"}))
+
+    def event(name):
+        def register(handler):
+            events[name] = handler
+            return handler
+        return register
+
+    app.event = event
+    monkeypatch.setitem(sys.modules, "slack_bolt", SimpleNamespace(App=lambda **_: app))
+    monkeypatch.setitem(sys.modules, "slack_bolt.adapter.socket_mode",
+                        SimpleNamespace(SocketModeHandler=lambda *_: SimpleNamespace(start=lambda: None)))
+    monkeypatch.setattr(core, "log", core.log)
+    bridge = importlib.import_module("slack-bridge")
+    monkeypatch.setattr(bridge, "PUBLIC_HISTORY", tmp_path / "public.jsonl")
+    monkeypatch.setattr(bridge, "PRIVATE_HISTORY", tmp_path / "private.jsonl")
+    (tmp_path / "private.jsonl").write_text("private transcript")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "mock-bot")
+    monkeypatch.setenv("SLACK_APP_TOKEN", "mock-app")
+    monkeypatch.setattr(bridge, "CREDS_SLACK", tmp_path / "no-credentials")
+    monkeypatch.setattr(core, "load_chat_anthropic_key", lambda: "")
+    monkeypatch.setattr(core, "load_system_prompt", lambda **_: "")
+    monkeypatch.setattr(bridge.urllib.request, "urlopen",
+                        lambda *_: pytest.fail("Slack transport should not run"))
+    tasks.add("Contrato privado", "pendiente", "chat de prueba")
+    responses = []
+
+    def send(event_name, user, text="Mis pendientes", **extra):
+        events[event_name]({"channel": "C1", "user": user, "text": text,
+                            **extra}, lambda **reply: responses.append(reply["text"]), None)
+
+    monkeypatch.delenv("SLACK_ALLOWED_USERS", raising=False)
+    bridge.main()
+    send("message", "U1", channel_type="im")
+    assert responses.pop() == core._DONNA_PRIVATE_NOTICE
+    monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1")
+    bridge.main()
+    send("message", "U2", channel_type="im")
+    assert not responses
+    send("app_mention", "U1")
+    assert responses.pop() == core._DONNA_PRIVATE_NOTICE
+    send("message", "U1", channel_type="im", thread_ts="100.0")
+    assert "Contrato privado" in responses.pop()
+
+    original = core._call_llm_impl
+
+    def read_history_file(*_args, **_kwargs):
+        return EXECUTE_TOOL("read_memory", {"filename": "private.jsonl"}), "mock"
+
+    monkeypatch.setattr(core, "_call_llm_impl", read_history_file)
+    send("app_mention", "U1")
+    assert responses.pop() == core._DONNA_PRIVATE_NOTICE
+    monkeypatch.setattr(core, "_call_llm_impl", original)
+
+    whisper = tmp_path / "whisper-models"
+    whisper.mkdir()
+    (whisper / "ggml-medium.bin").touch()
+    monkeypatch.setattr(bridge, "HOME_OC", tmp_path)
+    exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda path: str(path) == "/usr/local/bin/whisper-cli" or exists(path))
+    monkeypatch.setattr(bridge.urllib.request, "urlopen", lambda *_, **_kwargs: (tmp_path / "audio.ogg").open("rb"))
+    (tmp_path / "audio.ogg").touch()
+
+    def run(command, **_):
+        if "-of" in command:
+            Path(command[command.index("-of") + 1] + ".txt").write_text("Hola")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(bridge.subprocess, "run", run)
+    files = [{"url_private": "https://example.test/audio", "mimetype": "audio/ogg"}]
+    send("app_mention", "U1", text="Resumen de mis pendientes", files=files)
+    assert "Contrato privado" not in responses[-1]
+    assert core._DONNA_PRIVATE_NOTICE in responses.pop()
+    send("message", "U1", text="Resumen de mis pendientes", channel_type="im", files=files)
+    assert "Contrato privado" in responses.pop()
+
+
+def test_deploy_restarts_installed_donna_services(tmp_path):
+    deploy = (Path(__file__).resolve().parents[1] / "deploy.sh").read_text()
+    start = deploy.index("systemctl daemon-reload\n")
+    stop = deploy.index("\nfi", deploy.index("# Scheduler —", start)) + len("\nfi")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for unit in ("telegram-bridge", "slack-bridge", "openclaw_gateway", "scheduler"):
+        (scripts / (unit + ".py")).touch()
+    credentials = tmp_path / "credentials"
+    credentials.mkdir()
+    (credentials / "slack.env").write_text("SLACK_BOT_TOKEN=xoxb-mock\n")
+    shell = (
+        'set -eu\nENV_OUT=/dev/null\n'
+        'systemctl() { printf "%s\\n" "$*"; }\n'
+        'ok() { :; }\nwarn() { :; }\n'
+        + deploy[start:stop].replace("/opt/openclaw", str(tmp_path))
+    )
+    result = subprocess.run(["bash", "-c", shell], text=True, capture_output=True, check=True)
+    calls = result.stdout.splitlines()
+    for unit in ("telegram-bridge", "slack-bridge", "openclaw-gateway", "scheduler"):
+        assert calls.index("daemon-reload") < calls.index(f"enable {unit}") < calls.index(f"restart {unit}")
 
 
 def test_uncertain_dispatch_never_resends(tasks, monkeypatch):
