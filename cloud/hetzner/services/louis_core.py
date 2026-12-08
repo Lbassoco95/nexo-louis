@@ -2756,12 +2756,11 @@ def _donna_provenance_rows(registry, detail, titles, ordinal, history):
 
 def resolve_donna_provenance(question, history):
     if not _donna_allowed() or not is_donna_provenance_question(question):
-        return None
+        return []
     _, _, detail, _, titles, ordinal, _ = _donna_intent(question, history)
     if not (detail or titles or ordinal):
-        return None
-    rows = _donna_provenance_rows(_donna_registry(), detail, titles, ordinal, history)
-    return "\n".join(donna_tasks.describe(row) for row in rows) or None
+        return []
+    return _donna_provenance_rows(_donna_registry(), detail, titles, ordinal, history)
 
 
 def _donna_route(message, history):
@@ -6374,9 +6373,7 @@ def generar_documento_directo(api_key: str, system_prompt: str, history: list,
     tipo = _doc_tipo_de_mensaje(user_message)
     if provenance_report:
         titulo = "Procedencia de pendientes"
-        resultado = _generar_documento_tool(
-            tipo, titulo, "\n".join(f"- {line}" for line in provenance_report.splitlines()),
-        )
+        resultado = _generar_documento_tool(tipo, titulo, provenance_report)
         if resultado.startswith("ERROR"):
             return f"⚠️ {resultado}", "doc-error"
         return f"📄 Listo: *{titulo}*. Te lo mando como {tipo.upper()} aquí abajo.", f"doc-{tipo}"

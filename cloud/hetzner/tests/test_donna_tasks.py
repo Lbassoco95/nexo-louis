@@ -291,7 +291,7 @@ def test_telegram_answers_provenance_and_generates_explicit_document(tasks, tmp_
         assert msg == request_text
         assert history[-2]["content"] == question
         assert "chat de prueba" in history[-1]["content"]
-        assert provenance_report == history[-1]["content"]
+        assert "chat de prueba" in provenance_report
         return "Documento listo", "doc"
 
     monkeypatch.setattr(core, "generar_documento_directo", generate)
@@ -449,7 +449,8 @@ def test_telegram_legal_topic_generates_provenance_only_for_resolved_tasks(tasks
     else:
         assert not legal_calls
         assert heading == "Procedencia de pendientes"
-        assert f"#{task_id} · {title}" in body
+        assert f"## Registro #{task_id}" in body
+        assert f"- título: {title}" in body
         assert f"origen: acta de prueba ({tasks.get(task_id)['source_date']})" in body
         assert "acta de prueba" in replies[0]
 
@@ -472,6 +473,37 @@ def test_provenance_reports_generated_in_same_minute_do_not_overwrite(tmp_path, 
 
     assert len({name for name, _ in queued}) == 3
     assert {path.name: path.read_bytes() for path in tmp_path.glob("*/*.pdf")} == dict(queued)
+
+
+def test_telegram_provenance_powerpoint_uses_one_bullet_per_field(tasks, tmp_path, monkeypatch):
+    bridge = importlib.import_module("telegram-bridge")
+    monkeypatch.setattr(bridge, "HISTORY_FILE", tmp_path / "telegram-history.jsonl")
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda *_args, **_kw: None)
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "GENERATED_DIR", tmp_path)
+    presentations = []
+
+    def render(_title, body):
+        presentations.append(body)
+        return b"pptx"
+
+    monkeypatch.setattr(core, "_generar_pptx", render)
+    monkeypatch.setattr(core, "_queue_file", lambda *_args: None)
+    title = "Revisar el expediente del amparo y confirmar el plazo de entrega con el área jurídica"
+    task_id, _ = tasks.add(title, "pendiente", "acta de la reunión", project="Amparo",
+                           due="2026-12-21", review="2026-12-14")
+    assert len(d.describe(tasks.get(task_id))) > 180
+    message = {"chat": {"id": 1}, "text": f"¿De dónde salió #{task_id}? Hazme un documento en PowerPoint"}
+    bridge.process_update({"message": message}, "mock-token", "1", "", "")
+
+    [body] = presentations
+    stamp = tasks.get(task_id)["source_date"]
+    assert body.splitlines() == [
+        f"## Registro #{task_id}", f"- título: {title}", "- estado: abierto",
+        "- proyecto: Amparo", "- vence: 2026-12-21", "- revisar: 2026-12-14",
+        f"- origen: acta de la reunión ({stamp})", f"- alta: {stamp}",
+        f"- último cambio: {stamp}", f"- verificación: {stamp}",
+    ]
 
 
 @pytest.mark.parametrize("message", [

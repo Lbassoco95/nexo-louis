@@ -339,10 +339,10 @@ class Kawiil:
             registry.record_poll(task["id"], state=status, result=result)
 
 
-def describe(task):
+def _provenance_fields(task):
     source_date = task["source_date"] or "sin fecha de origen conocida"
     verified = task["verified_at"] or "sin verificación registrada"
-    labels = [f"#{task['id']} · {task['title']} — {task['status']}"]
+    labels = []
     if task["project"]:
         labels.append(f"proyecto: {task['project']}")
     if task["due"]:
@@ -358,7 +358,20 @@ def describe(task):
         labels.append(f"despacho: {task['dispatch_state']}")
     if task["remote_result"]:
         labels.append(task["remote_result"])
-    return " · ".join(labels)
+    return labels
+
+
+def describe(task):
+    identity = f"#{task['id']} · {task['title']} — {task['status']}"
+    return " · ".join([identity, *_provenance_fields(task)])
+
+
+def provenance_report(tasks):
+    sections = []
+    for task in tasks:
+        fields = [f"título: {task['title']}", f"estado: {task['status']}", *_provenance_fields(task)]
+        sections.append("\n".join([f"## Registro #{task['id']}", *(f"- {' '.join(field.split())}" for field in fields)]))
+    return "\n\n".join(sections)
 
 
 def main():

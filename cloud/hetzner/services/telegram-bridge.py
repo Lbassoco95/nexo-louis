@@ -618,9 +618,10 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
         document_context = {}
         if combined_request:
             question, document_request = combined_request
-            provenance = core.resolve_donna_provenance(question, history)
-            if provenance:
-                document_context["provenance_report"] = provenance
+            records = core.resolve_donna_provenance(question, history)
+            if records:
+                provenance = "\n".join(core.donna_tasks.describe(record) for record in records)
+                document_context["provenance_report"] = core.donna_tasks.provenance_report(records)
             else:
                 document_context["provenance_question"] = question
             if donna_command and provenance is None:
