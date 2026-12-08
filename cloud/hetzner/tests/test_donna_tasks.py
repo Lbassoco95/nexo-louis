@@ -17,6 +17,7 @@ import louis_core as core
 NOW = datetime(2026, 12, 8, 18, tzinfo=timezone.utc)
 ASK = "Que onda, qué sabes de los pendientes que traemos o contexto tienes de lo que tenemos"
 EXECUTE_TOOL = core.execute_tool
+BUILD_APP_HOY = core.build_app_hoy
 
 
 @pytest.fixture
@@ -101,13 +102,23 @@ def test_pwa_checkbox_uses_exact_visible_text_without_fuzzy_registry_match(tasks
     tasks.import_agenda(agenda)
     with agenda.open("a") as file:
         file.write("- [ ] **Urgente** cerrar cliente sur\n")
-    label = core.build_app_hoy()["urgentes"][1]["texto"]
+    label = BUILD_APP_HOY()["urgentes"][1]["texto"]
     assert core.close_app_agenda_item(label) == "OK cerré: Urgente cerrar cliente sur"
     assert agenda.read_text().splitlines() == [
         "- [ ] **Urgente** cerrar cliente norte", "- [x] **Urgente** cerrar cliente sur",
     ]
     assert tasks.get(1)["status"] == "por verificar"
     assert core.close_app_agenda_item("Urgente cerrar cliente norte")
+    assert tasks.get(1)["status"] == "hecho"
+
+
+def test_pwa_can_close_open_checkbox_with_multiple_spaces(tasks, tmp_path):
+    agenda = tmp_path / "AGENDA.md"
+    agenda.write_text("- [  ] Urgente revisar oficio\n")
+    assert tasks.import_agenda(agenda) == 1
+    label = BUILD_APP_HOY()["urgentes"][0]["texto"]
+    assert core.close_app_agenda_item(label) == "OK cerré: Urgente revisar oficio"
+    assert agenda.read_text() == "- [x] Urgente revisar oficio\n"
     assert tasks.get(1)["status"] == "hecho"
 
 

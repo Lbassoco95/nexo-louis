@@ -19,7 +19,7 @@ STATUSES = ("por verificar", "abierto", "en curso", "bloqueado", "hecho", "cance
 KINDS = ("pendiente", "seguimiento", "funcionalidad")
 FINAL = ("hecho", "cancelado")
 REMOTE_FINAL = ("completed", "error", "cancelled")
-CHECKBOX = re.compile(r"^\s*-\s*\[([ xX])\]\s+(.+?)\s*$")
+CHECKBOX = re.compile(r"^\s*-\s*\[(\s*|[xX])\]\s+(.+?)\s*$")
 CAPTURE_DATE = re.compile(r"\s+·\s*\[capturado (\d{4}-\d{2}-\d{2})\]")
 LEGACY_TAG = re.compile(r"\s+·\s*\[(?:capturado|visto|archivado|auto) \d{4}-\d{2}-\d{2}\]")
 

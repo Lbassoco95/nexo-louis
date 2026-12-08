@@ -2578,7 +2578,7 @@ def _donna_listing(registry, *, features=False, today=None, days=None):
 
 def _donna_open_legacy_identity(line):
     match = donna_tasks.CHECKBOX.match(line)
-    if not match or match[1] != " ":
+    if not match or match[1].strip():
         return None
     body = match[2]
     captured = donna_tasks.CAPTURE_DATE.search(body)
@@ -2607,14 +2607,14 @@ def close_app_agenda_item(text):
     matches = []
     for i, line in enumerate(lines):
         checkbox = donna_tasks.CHECKBOX.match(line)
-        if checkbox and checkbox[1] == " " and _agenda_deadline_label(checkbox[2]) == text:
+        if checkbox and not checkbox[1].strip() and _agenda_deadline_label(checkbox[2]) == text:
             matches.append(i)
     if len(matches) != 1:
         return None
     index = matches[0]
     registry = _donna_registry()
     task = _donna_legacy_record(registry, lines, index)
-    lines[index] = re.sub(r"\[ \]", "[x]", lines[index], count=1)
+    lines[index] = re.sub(r"\[\s*\]", "[x]", lines[index], count=1)
     path.write_text("".join(lines))
     if task:
         registry.update(task["id"], status="hecho")
@@ -2638,7 +2638,7 @@ def _donna_legacy_edit(task, *, title=None, closed=None):
     if index is None:
         return
     if closed is not None:
-        lines[index] = re.sub(r"\[[ xX]\]", "[x]" if closed else "[ ]", lines[index], count=1)
+        lines[index] = re.sub(r"\[(?:\s*|[xX])\]", "[x]" if closed else "[ ]", lines[index], count=1)
     if title is not None:
         lines[index] = lines[index].replace(task["title"], title, 1)
     path.write_text("".join(lines))
