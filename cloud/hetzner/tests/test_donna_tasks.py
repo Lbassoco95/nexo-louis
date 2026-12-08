@@ -312,6 +312,33 @@ def test_provenance_matches_registry_title_and_not_an_older_listing(tasks):
     assert not core.is_donna_task_command("¿De dónde salió eso?", [listing, {"role": "user", "content": "Otra cosa"}])
 
 
+@pytest.mark.parametrize("reference,index", [
+    ("el primero", 0), ("el segundo", 1), ("el tercero", 2), ("el último", 3), ("el 2", 1), ("número 3", 2),
+])
+def test_provenance_resolves_ordinal_to_displayed_listing(tasks, reference, index):
+    last, _ = tasks.add("Entregar informe", "pendiente", "origen final")
+    first, _ = tasks.add("Llamar a Paula", "pendiente", "origen uno", due="2026-12-09")
+    second, _ = tasks.add("Revisar contrato", "pendiente", "origen dos", due="2026-12-10")
+    third, _ = tasks.add("Confirmar reunión", "pendiente", "origen tres", due="2026-12-11")
+    listing, _ = core.call_llm("", "", [], "Mis pendientes")
+    history = [{"role": "user", "content": "Mis pendientes"}, {"role": "assistant", "content": listing}]
+    tasks.update(first, status="hecho")
+    answer, route = core.call_llm("", "", history, f"¿De dónde salió {reference}?")
+    assert route == "pendientes"
+    assert answer.startswith(f"#{[first, second, third, last][index]} · ")
+    assert "origen:" in answer
+
+
+def test_provenance_asks_for_id_when_ordinal_cannot_be_resolved(tasks):
+    tasks.add("Revisar contrato", "pendiente", "chat de prueba")
+    listing, _ = core.call_llm("", "", [], "Mis pendientes")
+    history = [{"role": "user", "content": "Mis pendientes"}, {"role": "assistant", "content": listing}]
+    for previous, reference in [(history, "número 3"), ([], "el primero"), (history[:1], "el último")]:
+        answer, route = core.call_llm("", "", previous, f"¿De dónde salió {reference}?")
+        assert route == "pendientes"
+        assert "Dime su #ID" in answer
+
+
 def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_path, monkeypatch):
     bridge = importlib.import_module("telegram-bridge")
     history_file = tmp_path / "telegram-history.jsonl"

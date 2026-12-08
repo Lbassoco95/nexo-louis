@@ -2562,6 +2562,10 @@ _DONNA_LIST_RE = re.compile(
 _DONNA_SOURCE_RE = re.compile(
     r"\b(?:de\s+d[oó]nde|origen|fuente|actualizad[ao])\b", re.I)
 _DONNA_SOURCE_QUESTION_RE = re.compile(r"^\s*[¿?]*\s*de\s+d[oó]nde\s+(?:sali[oó]|viene)\b", re.I)
+_DONNA_ORDINAL_RE = re.compile(
+    r"\s*(?:el\s+(primero|segundo|tercero|[uú]ltimo)|(?:el|n[uú]mero)\s+(\d{1,12}))\s*\??", re.I,
+)
+_DONNA_LIST_HEADINGS = ("Pendientes y seguimientos registrados", "Backlog de funcionalidades")
 _DONNA_QUOTED = (
     r"""«[^»]*»|"(?:[^"\\]|\\.)*"|“[^”]*”|"""
     r"(?<![^\W\d_])'(?:[^'\\]|\\.|(?<=[^\W\d_])'(?=[^\W\d_]))*'(?![^\W\d_])"
@@ -2578,7 +2582,7 @@ def _donna_listing(registry, *, features=False, today=None, days=None):
     if days is not None:
         end = (today + timedelta(days=days)).isoformat()
         rows = [row for row in rows if any(value and value <= end for value in (row["due"], row["review"]))]
-    heading = "Backlog de funcionalidades" if features else "Pendientes y seguimientos registrados"
+    heading = _DONNA_LIST_HEADINGS[bool(features)]
     shown = rows[:20]
     if not shown:
         return f"{heading}: no hay registros abiertos para esta consulta."
@@ -2668,6 +2672,28 @@ def _donna_provenance_titles(msg, source_question):
             if " ".join(row["title"].casefold().split()) == reference]
 
 
+def _donna_ordinal_task_id(ordinal, history):
+    reply = ""
+    for item in reversed(history or []):
+        if item.get("role") == "assistant" and not reply:
+            reply = item.get("content") or ""
+        if item.get("role") == "user":
+            if _DONNA_LIST_RE.search(item.get("content") or ""):
+                break
+            reply = ""
+    else:
+        return None
+    if not isinstance(reply, str) or not reply.startswith(tuple(f"{heading}:\n" for heading in _DONNA_LIST_HEADINGS)):
+        return None
+    ids = re.findall(r"^• #(\d{1,12}) · ", reply, re.M)
+    word, number = ordinal.groups()
+    if number:
+        position = int(number)
+    else:
+        position = {"primero": 1, "segundo": 2, "tercero": 3}.get(word.casefold(), len(ids))
+    return int(ids[position - 1]) if 1 <= position <= len(ids) else None
+
+
 def _donna_intent(message, history):
     msg = (message or "").strip()
     dispatch = re.fullmatch(r"delega\s+#(\d{1,12})\s+a\s+([^\r\n]+)", msg, re.I)
@@ -2677,13 +2703,14 @@ def _donna_intent(message, history):
     detail = task_id if has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I) else None
     listing = _DONNA_LIST_RE.search(msg)
     source_question = _DONNA_SOURCE_QUESTION_RE.match(msg)
-    titles = _donna_provenance_titles(msg, source_question) if not (dispatch or update or detail or listing) else []
+    ordinal = _DONNA_ORDINAL_RE.fullmatch(msg[source_question.end():]) if source_question else None
+    titles = _donna_provenance_titles(msg, source_question) if not (dispatch or update or detail or listing or ordinal) else []
     previous_user = next((item["content"] for item in reversed(history or [])
                           if item.get("role") == "user" and isinstance(item.get("content"), str)), "")
     references_listing = not source_question or re.fullmatch(
         r"\s*(?:eso|esto|lo anterior|la lista|(?:los|mis) pendientes)\s*\??", msg[source_question.end():], re.I)
     clarification = has_source and references_listing and _DONNA_LIST_RE.search(previous_user) and not is_document_request(msg)
-    return dispatch, update, detail, listing, titles, clarification
+    return dispatch, update, detail, listing, titles, ordinal, clarification
 
 
 def is_donna_task_command(message, history):
@@ -2714,8 +2741,8 @@ def is_document_request(message):
 
 
 def _donna_route(message, history):
-    dispatch, update, detail, listing, titles, clarification = _donna_intent(message, history)
-    if not (dispatch or update or detail or listing or titles or clarification):
+    dispatch, update, detail, listing, titles, ordinal, clarification = _donna_intent(message, history)
+    if not (dispatch or update or detail or listing or titles or ordinal or clarification):
         return None
     if not _donna_allowed():
         return _DONNA_PRIVATE_NOTICE
@@ -2728,6 +2755,12 @@ def _donna_route(message, history):
     if titles:
         return "\n".join(donna_tasks.describe(task) for task in titles)
     registry = _donna_registry()
+    if ordinal:
+        task_id = _donna_ordinal_task_id(ordinal, history)
+        task = registry.get(task_id) if task_id is not None else None
+        if task:
+            return donna_tasks.describe(task)
+        return "No pude identificar ese elemento en el último listado. Dime su #ID para consultar el origen."
     if update or detail:
         number = int(update[2] if update else detail[1])
         task = registry.get(number)
