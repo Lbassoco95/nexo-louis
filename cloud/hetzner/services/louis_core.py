@@ -2562,8 +2562,12 @@ _DONNA_LIST_RE = re.compile(
 _DONNA_SOURCE_RE = re.compile(
     r"\b(?:de\s+d[oó]nde|origen|fuente|actualizad[ao])\b", re.I)
 _DONNA_SOURCE_QUESTION_RE = re.compile(r"^\s*[¿?]*\s*de\s+d[oó]nde\s+(?:sali[oó]|viene)\b", re.I)
+_DONNA_QUOTED = (
+    r"""«[^»]*»|"(?:[^"\\]|\\.)*"|“[^”]*”|"""
+    r"(?<![^\W\d_])'(?:[^'\\]|\\.|(?<=[^\W\d_])'(?=[^\W\d_]))*'(?![^\W\d_])"
+)
 _DONNA_DOC_REQUEST_RE = re.compile(
-    r"""(?P<question>(?:[^?\n"'«»“”‘’`]|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|«[^»]*»|“[^”]*”|‘[^’]*’|`[^`]*`)*[?\n])"""
+    rf"(?P<question>(?:{_DONNA_QUOTED}|(?!(?:{_DONNA_QUOTED}))[^?\n])*[?\n])"
     r"\s*(?:y\s+)?(?P<request>¡?\s*(?:hazme|g[eé]nera(?:me)?|prepara(?:me)?)\s+"
     r"(?:(?:un|el)\s+)?(?:pdf|documento|informe)\b.*)", re.I | re.S,
 )
