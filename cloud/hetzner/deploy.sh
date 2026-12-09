@@ -27,6 +27,23 @@ ok()    { printf "\033[1;32m✓\033[0m %s\n" "$*"; }
 warn()  { printf "\033[1;33m!\033[0m %s\n" "$*"; }
 fail()  { printf "\033[1;31m✗\033[0m %s\n" "$*"; exit 1; }
 
+deploy_service() {
+  local unit="$1" action="${2:-restart}"
+  if ! "$EXISTING_OPENCLAW_ENV"; then
+    systemctl enable "$unit"
+  elif ! systemctl is-enabled --quiet "$unit"; then
+    log "$unit no habilitado — se conserva su estado"
+    return
+  fi
+
+  systemctl "$action" "$unit"
+  if systemctl is-active --quiet "$unit"; then
+    ok "$unit activo"
+  else
+    warn "$unit no levantó — journalctl -u $unit -n 50"
+  fi
+}
+
 require_root() {
   [[ $EUID -eq 0 ]] || fail "Corre este script como root (estás como $(whoami))"
 }
@@ -227,9 +244,7 @@ systemctl daemon-reload
 
 # Telegram: arranca si el script existe y hay credencial
 if [[ -f /opt/openclaw/scripts/telegram-bridge.py ]]; then
-  systemctl enable telegram-bridge
-  systemctl restart telegram-bridge
-  ok "telegram-bridge activo"
+  deploy_service telegram-bridge
 else
   warn "telegram-bridge unit registrado pero NO arrancado (falta el seed)"
   warn "Después del seed corre: sudo systemctl enable --now telegram-bridge"
@@ -238,9 +253,7 @@ fi
 # Slack: arranca si el script existe y hay slack.env con tokens
 if [[ -f /opt/openclaw/scripts/slack-bridge.py ]]; then
   if [[ -f /opt/openclaw/credentials/slack.env ]] && grep -qE 'SLACK_BOT_TOKEN="?xoxb' /opt/openclaw/credentials/slack.env 2>/dev/null; then
-    systemctl enable slack-bridge
-    systemctl restart slack-bridge
-    ok "slack-bridge activo"
+    deploy_service slack-bridge
   else
     warn "slack-bridge.py presente pero falta /opt/openclaw/credentials/slack.env con SLACK_BOT_TOKEN/SLACK_APP_TOKEN"
     warn "Cuando esté el archivo: sudo systemctl enable --now slack-bridge"
@@ -252,13 +265,7 @@ fi
 # Gateway HTTP de Louis — la cara de louis.kawiil.mx (Caddy → 127.0.0.1:3000).
 # Reemplaza al binario oficial de OpenClaw (openclaw.ai responde 403).
 if [[ -f /opt/openclaw/scripts/openclaw_gateway.py ]]; then
-  systemctl enable openclaw-gateway
-  systemctl restart openclaw-gateway
-  if systemctl is-active --quiet openclaw-gateway; then
-    ok "openclaw-gateway activo (louis.kawiil.mx → :${OPENCLAW_PORT:-3000})"
-  else
-    warn "openclaw-gateway no levantó — journalctl -u openclaw-gateway -n 50"
-  fi
+  deploy_service openclaw-gateway
   # Nota de seguridad (diferida por decisión de Polo): el gateway no exige token
   # por default. Mientras no haya OPENCLAW_GATEWAY_TOKEN, protégelo con Cloudflare Access.
   grep -q '^OPENCLAW_GATEWAY_TOKEN=' "$ENV_OUT" 2>/dev/null \
@@ -269,25 +276,14 @@ fi
 
 # Scheduler — motor de tareas repetitivas (recordatorios recurrentes + briefing matutino).
 if [[ -f /opt/openclaw/scripts/scheduler.py ]]; then
-  systemctl enable scheduler
-  systemctl restart scheduler
-  if systemctl is-active --quiet scheduler; then
-    ok "scheduler activo (tareas repetitivas + briefing)"
-  else
-    warn "scheduler no levantó — journalctl -u scheduler -n 50"
-  fi
+  deploy_service scheduler
 else
   warn "scheduler.py no copiado — sin recordatorios ni briefing automático"
 fi
 
 # Biblioteca Legal (solo lectura, escucha en 127.0.0.1:4050; entra por Caddy+Microsoft o túnel SSH).
 if [[ -f /opt/openclaw/scripts/biblioteca.py ]]; then
-  systemctl enable --now biblioteca
-  if systemctl is-active --quiet biblioteca; then
-    ok "biblioteca activa en 127.0.0.1:4050 (túnel: ssh -L 4050:127.0.0.1:4050 ${SYSTEM_USER}@<servidor>)"
-  else
-    warn "biblioteca no levantó — journalctl -u biblioteca -n 50"
-  fi
+  deploy_service biblioteca start
 fi
 
 # Harvester legal SJF — actualiza las tesis del Semanario Judicial (timer diario).

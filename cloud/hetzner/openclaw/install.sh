@@ -241,6 +241,8 @@ fi
 
 # ── 7) systemd unit ────────────────────────────────────────
 log "Instalando systemd unit"
+EXISTING_OPENCLAW_UNIT=false
+[[ ! -f /etc/systemd/system/openclaw.service ]] || EXISTING_OPENCLAW_UNIT=true
 sed \
   -e "s|@@SYSTEM_USER@@|${SYSTEM_USER}|g" \
   -e "s|@@OPENCLAW_BIN@@|${OPENCLAW_BIN}|g" \
@@ -249,7 +251,12 @@ sed \
   "$SCRIPT_DIR/openclaw.service" > /etc/systemd/system/openclaw.service
 
 systemctl daemon-reload
-systemctl enable openclaw
+if ! "$EXISTING_OPENCLAW_UNIT"; then
+  systemctl enable openclaw
+elif ! systemctl is-enabled --quiet openclaw; then
+  log "openclaw no habilitado — se conserva su estado"
+  exit 0
+fi
 systemctl restart openclaw
 
 # ── 8) Verificación ────────────────────────────────────────

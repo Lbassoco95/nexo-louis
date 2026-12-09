@@ -572,6 +572,7 @@ def test_slack_registry_requires_allowlisted_dm_on_text_and_audio(tasks, tmp_pat
 
 def test_deploy_restarts_installed_donna_services(tmp_path):
     deploy = (Path(__file__).resolve().parents[1] / "deploy.sh").read_text()
+    helper = deploy[deploy.index("deploy_service()"):deploy.index("require_root()")]
     start = deploy.index("systemctl daemon-reload\n")
     stop = deploy.index("\nfi", deploy.index("# Scheduler —", start)) + len("\nfi")
     scripts = tmp_path / "scripts"
@@ -582,15 +583,16 @@ def test_deploy_restarts_installed_donna_services(tmp_path):
     credentials.mkdir()
     (credentials / "slack.env").write_text("SLACK_BOT_TOKEN=xoxb-mock\n")
     shell = (
-        'set -eu\nENV_OUT=/dev/null\n'
+        'set -eu\nENV_OUT=/dev/null\nEXISTING_OPENCLAW_ENV=true\n'
         'systemctl() { printf "%s\\n" "$*"; }\n'
         'ok() { :; }\nwarn() { :; }\n'
-        + deploy[start:stop].replace("/opt/openclaw", str(tmp_path))
+        + helper + deploy[start:stop].replace("/opt/openclaw", str(tmp_path))
     )
     result = subprocess.run(["bash", "-c", shell], text=True, capture_output=True, check=True)
     calls = result.stdout.splitlines()
     for unit in ("telegram-bridge", "slack-bridge", "openclaw-gateway", "scheduler"):
-        assert calls.index("daemon-reload") < calls.index(f"enable {unit}") < calls.index(f"restart {unit}")
+        assert calls.index("daemon-reload") < calls.index(f"is-enabled --quiet {unit}") < calls.index(f"restart {unit}")
+        assert f"enable {unit}" not in calls
 
 
 def test_uncertain_dispatch_never_resends(tasks, monkeypatch):
