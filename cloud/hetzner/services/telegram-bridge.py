@@ -615,16 +615,23 @@ def process_update(update, telegram_token, chat_id, api_key, system_prompt):
         log.info("→ Documento directo (Sonnet escribe contenido → PDF/PPTX/XLSX)")
         document_request = user_input
         provenance = None
+        document_context = {}
         if combined_request:
             question, document_request = combined_request
-            if donna_command:
+            records = core.resolve_donna_provenance(question, history)
+            if records:
+                provenance = "\n".join(core.donna_tasks.describe(record) for record in records)
+                document_context["provenance_report"] = core.donna_tasks.provenance_report(records)
+            else:
+                document_context["provenance_question"] = question
+            if donna_command and provenance is None:
                 provenance, _ = core.call_llm(api_key, system_prompt, history, question, history_file=HISTORY_FILE)
             history = history + [{"role": "user", "content": question}]
             if provenance is not None:
                 history.append({"role": "assistant", "content": provenance})
                 telegram_send_message(telegram_token, chat_id, provenance, parse_mode="Markdown")
         response, model_used = core.generar_documento_directo(
-            api_key, system_prompt, history, document_request
+            api_key, system_prompt, history, document_request, **document_context
         )
         core.append_history(HISTORY_FILE, "assistant", f"{provenance}\n\n{response}" if provenance else response)
         telegram_send_message(telegram_token, chat_id, response, parse_mode="Markdown")

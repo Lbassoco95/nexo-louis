@@ -2566,6 +2566,10 @@ _DONNA_ORDINAL_RE = re.compile(
     r"\s*(?:el\s+(primero|segundo|tercero|[uú]ltimo)|(?:el|n[uú]mero)\s+(\d{1,12}))\s*\??", re.I,
 )
 _DONNA_LIST_HEADINGS = ("Pendientes y seguimientos registrados", "Backlog de funcionalidades")
+_DONNA_CLARIFICATION = (
+    "No puedo atribuir ni dar por actualizado un punto de la respuesta anterior sin un registro. "
+    "Dime su #ID para ver su origen y última actualización.\n\n"
+)
 _DONNA_QUOTED = (
     r"""«[^»]*»|"(?:[^"\\]|\\.)*"|“[^”]*”|"""
     r"(?<![^\W\d_])'(?:[^'\\]|\\.|(?<=[^\W\d_])'(?=[^\W\d_]))*'(?![^\W\d_])"
@@ -2672,19 +2676,20 @@ def _donna_provenance_titles(msg, source_question):
             if " ".join(row["title"].casefold().split()) == reference]
 
 
-def _donna_ordinal_task_id(ordinal, history):
-    reply = ""
+def _donna_latest_listing(history):
     for item in reversed(history or []):
-        if item.get("role") == "assistant" and not reply:
-            reply = item.get("content") or ""
-        if item.get("role") == "user":
-            if _DONNA_LIST_RE.search(item.get("content") or ""):
-                break
-            reply = ""
-    else:
-        return None
-    if not isinstance(reply, str) or not reply.startswith(tuple(f"{heading}:\n" for heading in _DONNA_LIST_HEADINGS)):
-        return None
+        reply = item.get("content")
+        if item.get("role") == "user" and isinstance(reply, str) and is_agents_list_command(reply):
+            return None
+        if item.get("role") == "assistant" and isinstance(reply, str):
+            listing = reply.removeprefix(_DONNA_CLARIFICATION)
+            if listing.startswith(tuple(f"{heading}:" for heading in _DONNA_LIST_HEADINGS)):
+                return listing
+    return None
+
+
+def _donna_ordinal_task_id(ordinal, history):
+    reply = _donna_latest_listing(history) or ""
     ids = re.findall(r"^• #(\d{1,12}) · ", reply, re.M)
     word, number = ordinal.groups()
     if number:
@@ -2703,8 +2708,9 @@ def _donna_intent(message, history):
     detail = task_id if has_source or re.match(r"^\s*(?:pendiente|seguimiento|funcionalidad|detalle|estado)\s+#", msg, re.I) else None
     listing = _DONNA_LIST_RE.search(msg)
     source_question = _DONNA_SOURCE_QUESTION_RE.match(msg)
-    ordinal = _DONNA_ORDINAL_RE.fullmatch(msg[source_question.end():]) if source_question else None
-    titles = _donna_provenance_titles(msg, source_question) if not (dispatch or update or detail or listing or ordinal) else []
+    position = _DONNA_ORDINAL_RE.fullmatch(msg[source_question.end():]) if source_question else None
+    ordinal = position if position and _donna_latest_listing(history) is not None else None
+    titles = _donna_provenance_titles(msg, source_question) if not (dispatch or update or detail or listing or position) else []
     previous_user = next((item["content"] for item in reversed(history or [])
                           if item.get("role") == "user" and isinstance(item.get("content"), str)), "")
     references_listing = not source_question or re.fullmatch(
@@ -2740,6 +2746,23 @@ def is_document_request(message):
     return needs_doc_sonnet(message)
 
 
+def _donna_provenance_rows(registry, detail, titles, ordinal, history):
+    if titles:
+        return titles
+    task_id = _donna_ordinal_task_id(ordinal, history) if ordinal else int(detail[1]) if detail else None
+    task = registry.get(task_id) if task_id is not None else None
+    return [task] if task else []
+
+
+def resolve_donna_provenance(question, history):
+    if not _donna_allowed() or not is_donna_provenance_question(question):
+        return []
+    _, _, detail, _, titles, ordinal, _ = _donna_intent(question, history)
+    if not (detail or titles or ordinal):
+        return []
+    return _donna_provenance_rows(_donna_registry(), detail, titles, ordinal, history)
+
+
 def _donna_route(message, history):
     dispatch, update, detail, listing, titles, ordinal, clarification = _donna_intent(message, history)
     if not (dispatch or update or detail or listing or titles or ordinal or clarification):
@@ -2752,37 +2775,34 @@ def _donna_route(message, history):
         except ValueError as exc:
             return str(exc)
         return client.dispatch(_donna_registry(), int(dispatch[1]), dispatch[2].strip())
-    if titles:
-        return "\n".join(donna_tasks.describe(task) for task in titles)
     registry = _donna_registry()
+    if not update and (detail or titles or ordinal):
+        rows = _donna_provenance_rows(registry, detail, titles, ordinal, history)
+        if rows:
+            return "\n".join(donna_tasks.describe(row) for row in rows)
     if ordinal:
-        task_id = _donna_ordinal_task_id(ordinal, history)
-        task = registry.get(task_id) if task_id is not None else None
-        if task:
-            return donna_tasks.describe(task)
         return "No pude identificar ese elemento en el último listado. Dime su #ID para consultar el origen."
-    if update or detail:
-        number = int(update[2] if update else detail[1])
+    if detail and not update:
+        return f"No encontré el registro #{int(detail[1])}."
+    if update:
+        number = int(update[2])
         task = registry.get(number)
         if not task:
             return f"No encontré el registro #{number}."
-        if update:
-            states = {"cierra": "hecho", "completa": "hecho", "reabre": "abierto", "cancela": "cancelado"}
-            verb = update[1].lower()
-            try:
-                fields = ({"status": states[verb]} if verb in states else
-                          _donna_fields(update[3] or "", update=True))
-                changed = registry.update(number, **fields)
-            except ValueError as exc:
-                return str(exc)
-            if task["legacy_key"]:
-                _donna_legacy_edit(task, title=changed["title"] if "title" in fields else None,
-                                   closed=changed["status"] in donna_tasks.FINAL if "status" in fields else None)
-            task = changed
-        return donna_tasks.describe(task)
+        states = {"cierra": "hecho", "completa": "hecho", "reabre": "abierto", "cancela": "cancelado"}
+        verb = update[1].lower()
+        try:
+            fields = ({"status": states[verb]} if verb in states else
+                      _donna_fields(update[3] or "", update=True))
+            changed = registry.update(number, **fields)
+        except ValueError as exc:
+            return str(exc)
+        if task["legacy_key"]:
+            _donna_legacy_edit(task, title=changed["title"] if "title" in fields else None,
+                               closed=changed["status"] in donna_tasks.FINAL if "status" in fields else None)
+        return donna_tasks.describe(changed)
     if clarification and not listing:
-        return ("No puedo atribuir ni dar por actualizado un punto de la respuesta anterior sin un registro. "
-                "Dime su #ID para ver su origen y última actualización.\n\n" + _donna_listing(registry))
+        return _DONNA_CLARIFICATION + _donna_listing(registry)
     msg = message.strip()
     features = bool(re.search(r"\b(?:backlog|funcionalidades)\b", msg, re.I))
     today = registry.clock().astimezone(TZ_CDMX).date()
@@ -5789,8 +5809,16 @@ def _guardar_generado(content: bytes, filename: str) -> str | None:
         sub = GENERATED_DIR / _dt.date.today().strftime("%Y-%m")
         sub.mkdir(parents=True, exist_ok=True)
         dest = sub / filename
-        dest.write_bytes(content)
-        return str(dest)
+        stem, ext = dest.stem, dest.suffix
+        suffix = 1
+        while True:
+            try:
+                with dest.open("xb") as generated:
+                    generated.write(content)
+                return str(dest)
+            except FileExistsError:
+                suffix += 1
+                dest = dest.with_name(f"{stem}_{suffix}{ext}")
     except Exception as e:
         log.warning(f"No pude guardar generado {filename}: {e}")
         return None
@@ -6289,8 +6317,10 @@ def _generar_documento_tool(tipo: str, titulo: str, contenido: str, agente: str 
         "pptx": "📊 PowerPoint listo — ábrelo en Keynote o PowerPoint",
         "xlsx": "📊 Excel listo — ábrelo en Numbers o Excel",
     }
-    _queue_file(data, fname, captions.get(tipo, f"📄 {titulo[:60]}"))
     saved = _guardar_generado(data, fname)
+    if saved:
+        fname = Path(saved).name
+    _queue_file(data, fname, captions.get(tipo, f"📄 {titulo[:60]}"))
     extra = " · guardado en Hetzner (se sincroniza a tu Mac)" if saved else ""
     return f"✅ {tipo.upper()} generado: {fname} ({len(data):,} bytes) — entregado en este chat{extra}"
 
@@ -6329,7 +6359,8 @@ def _es_analisis_legal(msg: str) -> bool:
 
 
 def generar_documento_directo(api_key: str, system_prompt: str, history: list,
-                              user_message: str) -> tuple:
+                              user_message: str, *, provenance_question: str = "",
+                              provenance_report: str = "") -> tuple:
     """Flujo DIRECTO y determinístico para pedidos de documento.
 
     En vez de depender de que el modelo llame una tool (poco confiable), hace UNA
@@ -6340,6 +6371,12 @@ def generar_documento_directo(api_key: str, system_prompt: str, history: list,
     Returns: (texto_confirmacion, model_used).
     """
     tipo = _doc_tipo_de_mensaje(user_message)
+    if provenance_report:
+        titulo = "Procedencia de pendientes"
+        resultado = _generar_documento_tool(tipo, titulo, provenance_report)
+        if resultado.startswith("ERROR"):
+            return f"⚠️ {resultado}", "doc-error"
+        return f"📄 Listo: *{titulo}*. Te lo mando como {tipo.upper()} aquí abajo.", f"doc-{tipo}"
     # Contexto: últimas conversaciones para que el documento use lo ya discutido.
     ctx_msgs = []
     for h in (history or [])[-8:]:
@@ -6350,10 +6387,11 @@ def generar_documento_directo(api_key: str, system_prompt: str, history: list,
     # Agentes internacionales = referencia → agente mexicano (kawiil-nelli) mexicaniza.
     # Así el doc lleva análisis riguroso + cita real (no un solo tiro genérico), y se
     # acredita al agente que lo produjo.
-    if _es_analisis_legal(user_message):
+    legal_request = f"{provenance_question}\n{user_message}" if provenance_question else user_message
+    if _es_analisis_legal(legal_request):
         ctx_txt = "\n".join(c["content"] for c in ctx_msgs[-4:]) if ctx_msgs else ""
         try:
-            analisis = _consejo_experto_legal(area="", pregunta=user_message, contexto=ctx_txt,
+            analisis = _consejo_experto_legal(area="", pregunta=legal_request, contexto=ctx_txt,
                                               incluir_referencia=False)
         except Exception as e:
             analisis = ""
@@ -9174,9 +9212,10 @@ def _invocar_agente(
             # Reportes de agentes → HTML interactivo (motor único louis_html: logo
             # Kawiil, secciones colapsables, buscador y chat). Regla de Polo: HTML por defecto.
             html_bytes = _md_to_html(titulo, nombre, raw)
-            _queue_file(html_bytes, f"{fname_base}.html",
+            fname = f"{fname_base}.html"
+            saved = _guardar_generado(html_bytes, fname)
+            _queue_file(html_bytes, Path(saved).name if saved else fname,
                         f"🌐 {titulo[:60]} — HTML interactivo (ábrelo en el navegador)")
-            _guardar_generado(html_bytes, f"{fname_base}.html")
             ext_msg = "HTML interactivo"
             preview = raw[:600].strip()
             return (

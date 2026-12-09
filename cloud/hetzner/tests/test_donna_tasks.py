@@ -1,3 +1,4 @@
+import datetime as dt
 import importlib
 import json
 import subprocess
@@ -286,10 +287,11 @@ def test_telegram_answers_provenance_and_generates_explicit_document(tasks, tmp_
     core.append_history(history_file, "user", "Mis pendientes")
     question = f"¿De dónde salió #{task_id}?" if by_id else "¿De dónde salió lo de preparar el informe?"
 
-    def generate(_key, _prompt, history, msg):
+    def generate(_key, _prompt, history, msg, *, provenance_report):
         assert msg == request_text
         assert history[-2]["content"] == question
         assert "chat de prueba" in history[-1]["content"]
+        assert "chat de prueba" in provenance_report
         return "Documento listo", "doc"
 
     monkeypatch.setattr(core, "generar_documento_directo", generate)
@@ -333,10 +335,45 @@ def test_provenance_asks_for_id_when_ordinal_cannot_be_resolved(tasks):
     tasks.add("Revisar contrato", "pendiente", "chat de prueba")
     listing, _ = core.call_llm("", "", [], "Mis pendientes")
     history = [{"role": "user", "content": "Mis pendientes"}, {"role": "assistant", "content": listing}]
-    for previous, reference in [(history, "número 3"), ([], "el primero"), (history[:1], "el último")]:
-        answer, route = core.call_llm("", "", previous, f"¿De dónde salió {reference}?")
-        assert route == "pendientes"
-        assert "Dime su #ID" in answer
+    answer, route = core.call_llm("", "", history, "¿De dónde salió número 3?")
+    assert route == "pendientes"
+    assert "Dime su #ID" in answer
+    assert not core.is_donna_task_command("¿De dónde salió el primero?", [])
+    assert not core.is_donna_task_command("¿De dónde salió el último?", history[:1])
+
+
+def test_ordinal_uses_listing_refreshed_by_provenance_clarification(tasks):
+    old, _ = tasks.add("Pendiente original", "pendiente", "origen anterior")
+    new, _ = tasks.add("Siguiente pendiente", "pendiente", "origen nuevo")
+    listing, _ = core.call_llm("", "", [], "Mis pendientes")
+    history = [{"role": "user", "content": "Mis pendientes"}, {"role": "assistant", "content": listing}]
+    tasks.update(old, status="hecho")
+    question = "¿De dónde salió eso?"
+    clarification, _ = core.call_llm("", "", history, question)
+    history += [{"role": "user", "content": question}, {"role": "assistant", "content": clarification}]
+    answer, route = core.call_llm("", "", history, "¿De dónde salió el primero?")
+    assert route == "pendientes"
+    assert answer.startswith(f"#{new} · ")
+    assert "origen nuevo" in answer
+
+
+def test_telegram_ordinal_after_agents_listing_does_not_use_older_tasks(tasks, tmp_path, monkeypatch):
+    bridge = importlib.import_module("telegram-bridge")
+    history_file = tmp_path / "telegram-history.jsonl"
+    monkeypatch.setattr(bridge, "HISTORY_FILE", history_file)
+    monkeypatch.setattr(core, "AGENTS_DIR", tmp_path)
+    (tmp_path / "legal-prueba.md").touch()
+    tasks.add("Revisar contrato", "pendiente", "registro privado")
+    replies = []
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda _token, _chat, text, **_kw: replies.append(text))
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "call_deepseek", lambda *_args: "Respuesta por el flujo normal.")
+    monkeypatch.setattr(core, "call_claude", lambda *_args, **_kw: "Respuesta por el flujo normal.")
+    for text in ("Mis pendientes", "lista agentes", "¿De dónde viene el primero?"):
+        bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
+    assert "Revisar contrato" in replies[0]
+    assert "*Agentes OpenClaw*" in replies[1]
+    assert replies[2] == "Respuesta por el flujo normal."
 
 
 def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_path, monkeypatch):
@@ -352,8 +389,9 @@ def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_pa
     question = "¿De dónde salió esta cifra en Excel?"
     request = "Envíame un PDF con la explicación"
 
-    def generate(_key, _prompt, history, msg):
+    def generate(_key, _prompt, history, msg, *, provenance_question):
         assert history[-1] == {"role": "user", "content": question}
+        assert provenance_question == question
         documents.append((msg, core._doc_tipo_de_mensaje(msg)))
         return "Listo", "doc"
 
@@ -362,6 +400,110 @@ def test_telegram_unrelated_provenance_with_pdf_uses_document_flow(tasks, tmp_pa
     assert not core.is_donna_task_command(text, [])
     bridge.process_update({"message": {"chat": {"id": 1}, "text": text}}, "mock-token", "1", "", "")
     assert documents == [(request, "pdf")]
+
+
+@pytest.mark.parametrize("reference", ["title", "id", "ordinal", "unresolved"])
+def test_telegram_legal_topic_generates_provenance_only_for_resolved_tasks(tasks, tmp_path, monkeypatch, reference):
+    bridge = importlib.import_module("telegram-bridge")
+    history_file = tmp_path / "telegram-history.jsonl"
+    monkeypatch.setattr(bridge, "HISTORY_FILE", history_file)
+    replies = []
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda _token, _chat, text, **_kw: replies.append(text))
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "http_post_json", lambda *_a, **_kw: pytest.fail("no debe llamar a Claude"))
+    title = "el pendiente del amparo"
+    task_id, _ = tasks.add(title, "pendiente", "acta de prueba")
+    listing, _ = core.call_llm("", "", [], "Mis pendientes")
+    core.append_history(history_file, "user", "Mis pendientes")
+    core.append_history(history_file, "assistant", listing)
+    cited = {
+        "title": title,
+        "id": f"#{task_id} (amparo en Excel)",
+        "ordinal": "el primero",
+        "unresolved": "el análisis del amparo en Excel",
+    }[reference]
+    question = f"¿De dónde salió {cited}?"
+    request = "Hazme un PDF"
+    documents = []
+    legal_calls = []
+
+    def legal(**kwargs):
+        legal_calls.append(kwargs)
+        assert question in kwargs["pregunta"]
+        assert request in kwargs["pregunta"]
+        return "# Amparo\n" + "Análisis legal. " * 30
+
+    def render(kind, heading, body, *_args):
+        documents.append((kind, heading, body))
+        return "OK"
+
+    monkeypatch.setattr(core, "_consejo_experto_legal", legal)
+    monkeypatch.setattr(core, "_generar_documento_tool", render)
+    message = {"chat": {"id": 1}, "text": f"{question} {request}"}
+    bridge.process_update({"message": message}, "mock-token", "1", "", "")
+    [(kind, heading, body)] = documents
+    assert kind == "pdf"
+    if reference == "unresolved":
+        assert len(legal_calls) == 1
+        assert heading == "Amparo"
+    else:
+        assert not legal_calls
+        assert heading == "Procedencia de pendientes"
+        assert f"## Registro #{task_id}" in body
+        assert f"- título: {title}" in body
+        assert f"origen: acta de prueba ({tasks.get(task_id)['source_date']})" in body
+        assert "acta de prueba" in replies[0]
+
+
+def test_provenance_reports_generated_in_same_minute_do_not_overwrite(tmp_path, monkeypatch):
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(dt, "datetime", FixedDatetime)
+    monkeypatch.setattr(core, "GENERATED_DIR", tmp_path)
+    monkeypatch.setattr(core, "_generar_pdf", lambda _title, body, _agent: body.encode())
+    queued = []
+    monkeypatch.setattr(core, "_queue_file", lambda data, name, _cap: queued.append((name, data)))
+
+    for report in ("#1 · Primer pendiente", "#2 · Segundo pendiente", "#1 · Primer pendiente"):
+        _, route = core.generar_documento_directo("", "", [], "Hazme un PDF", provenance_report=report)
+        assert route == "doc-pdf"
+
+    assert len({name for name, _ in queued}) == 3
+    assert {path.name: path.read_bytes() for path in tmp_path.glob("*/*.pdf")} == dict(queued)
+
+
+def test_telegram_provenance_powerpoint_uses_one_bullet_per_field(tasks, tmp_path, monkeypatch):
+    bridge = importlib.import_module("telegram-bridge")
+    monkeypatch.setattr(bridge, "HISTORY_FILE", tmp_path / "telegram-history.jsonl")
+    monkeypatch.setattr(bridge, "telegram_send_message", lambda *_args, **_kw: None)
+    monkeypatch.setattr(core, "get_pending_files", lambda: [])
+    monkeypatch.setattr(core, "GENERATED_DIR", tmp_path)
+    presentations = []
+
+    def render(_title, body):
+        presentations.append(body)
+        return b"pptx"
+
+    monkeypatch.setattr(core, "_generar_pptx", render)
+    monkeypatch.setattr(core, "_queue_file", lambda *_args: None)
+    title = "Revisar el expediente del amparo y confirmar el plazo de entrega con el área jurídica"
+    task_id, _ = tasks.add(title, "pendiente", "acta de la reunión", project="Amparo",
+                           due="2026-12-21", review="2026-12-14")
+    assert len(d.describe(tasks.get(task_id))) > 180
+    message = {"chat": {"id": 1}, "text": f"¿De dónde salió #{task_id}? Hazme un documento en PowerPoint"}
+    bridge.process_update({"message": message}, "mock-token", "1", "", "")
+
+    [body] = presentations
+    stamp = tasks.get(task_id)["source_date"]
+    assert body.splitlines() == [
+        f"## Registro #{task_id}", f"- título: {title}", "- estado: abierto",
+        "- proyecto: Amparo", "- vence: 2026-12-21", "- revisar: 2026-12-14",
+        f"- origen: acta de la reunión ({stamp})", f"- alta: {stamp}",
+        f"- último cambio: {stamp}", f"- verificación: {stamp}",
+    ]
 
 
 @pytest.mark.parametrize("message", [
