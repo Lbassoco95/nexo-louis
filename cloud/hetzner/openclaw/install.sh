@@ -149,6 +149,7 @@ log "Generando $ENV_OUT (consumido por openclaw.service Y telegram-bridge.servic
   [[ -n "${KAWIIL_DISPATCH_TOKEN:-}" ]]   && echo "KAWIIL_DISPATCH_TOKEN=${KAWIIL_DISPATCH_TOKEN}"
   [[ -n "${KAWIIL_API_TOKEN:-}" ]]        && echo "KAWIIL_API_TOKEN=${KAWIIL_API_TOKEN}"
   [[ -n "${KAWIIL_ORCHESTRATOR_USER_ID:-}" ]] && echo "KAWIIL_ORCHESTRATOR_USER_ID=${KAWIIL_ORCHESTRATOR_USER_ID}"
+  [[ -n "${DONNA_NOTIFY_CHANNELS:-}" ]]   && echo "DONNA_NOTIFY_CHANNELS=${DONNA_NOTIFY_CHANNELS}"
   [[ -n "${DEEPSEEK_API_KEY:-}" ]]        && echo "DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}"
   for k in "${KEEP_VARS[@]}"; do
     [[ -n "${KEEP[$k]}" ]] && echo "${k}=${KEEP[$k]}"
@@ -241,6 +242,8 @@ fi
 
 # ── 7) systemd unit ────────────────────────────────────────
 log "Instalando systemd unit"
+EXISTING_OPENCLAW_UNIT=false
+[[ ! -f /etc/systemd/system/openclaw.service ]] || EXISTING_OPENCLAW_UNIT=true
 sed \
   -e "s|@@SYSTEM_USER@@|${SYSTEM_USER}|g" \
   -e "s|@@OPENCLAW_BIN@@|${OPENCLAW_BIN}|g" \
@@ -249,7 +252,12 @@ sed \
   "$SCRIPT_DIR/openclaw.service" > /etc/systemd/system/openclaw.service
 
 systemctl daemon-reload
-systemctl enable openclaw
+if ! "$EXISTING_OPENCLAW_UNIT"; then
+  systemctl enable openclaw
+elif ! systemctl is-enabled --quiet openclaw; then
+  log "openclaw no habilitado — se conserva su estado"
+  exit 0
+fi
 systemctl restart openclaw
 
 # ── 8) Verificación ────────────────────────────────────────

@@ -83,7 +83,7 @@ def _push_copia(text: str):
         log.exception("push (copia de Telegram) falló")
 
 
-def send_telegram(text: str):
+def send_telegram(text: str, *, copy_to_app: bool = True):
     try:
         import louis_push
         if louis_push.telegram_muted():  # Telegram apagado (touch /opt/openclaw/state/telegram_off)
@@ -107,7 +107,8 @@ def send_telegram(text: str):
     body = {"chat_id": chat_id, "text": formatted[:4000], "parse_mode": "HTML", "disable_web_page_preview": True}
     try:
         core.http_post_json(url, headers={}, body=body, timeout=15)
-        _push_copia(text)
+        if copy_to_app:
+            _push_copia(text)
         return True
     except urllib.error.HTTPError:
         # Fallback: quitar tags HTML y desescapar → texto plano legible (NO el markdown crudo).
@@ -116,7 +117,8 @@ def send_telegram(text: str):
         body["text"] = raw[:4000]
         try:
             core.http_post_json(url, headers={}, body=body, timeout=15)
-            _push_copia(text)
+            if copy_to_app:
+                _push_copia(text)
             return True
         except Exception as e:
             log.error(f"Telegram send falló: {e}")
@@ -372,16 +374,25 @@ def tick():
 
 
 def tick_donna(now=None):
+    import louis_push
+
     registry = core._donna_registry()
     try:
         core._donna_kawiil().poll(registry)
     except ValueError as exc:
         log.warning("Configuración de Kawiil inválida: %s", exc)
+    configured = os.environ.get("DONNA_NOTIFY_CHANNELS", "").strip() or "telegram,app"
+    channels = {channel.strip().lower() for channel in configured.split(",")}
+    if channels - {"telegram", "app"}:
+        log.warning("DONNA_NOTIFY_CHANNELS inválido; se usará solo la app")
+        channels = {"app"}
     today = (now or datetime.now(TZ_CDMX)).date()
     for index, (task_id, event, message) in enumerate(registry.notifications(today)):
         if index >= 5:
             break
-        if not send_telegram(message):
+        if louis_push.TELEGRAM_OFF_FLAG.exists() or "telegram" not in channels:
+            louis_push.notify_text_async(message, tab="hoy")
+        elif not send_telegram(message, copy_to_app="app" in channels):
             break
         registry.mark_notified(task_id, event)
 
