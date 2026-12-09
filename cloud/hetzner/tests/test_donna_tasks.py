@@ -399,15 +399,18 @@ def test_anthropic_401_uses_registry_instead_of_guessing_sources(tasks, monkeypa
 
 
 def test_scheduler_nudges_dedupe_and_retry_delivery(tasks, monkeypatch):
+    import louis_push
     import scheduler
 
+    monkeypatch.delenv("DONNA_NOTIFY_CHANNELS", raising=False)
+    monkeypatch.setattr(louis_push, "TELEGRAM_OFF_FLAG", tasks.path.parent / "telegram_off")
     stale, _ = tasks.add("Revisar expediente anterior", "pendiente", "chat")
     tasks.clock = lambda: NOW + timedelta(days=8)
     fresh, _ = tasks.add("Pedir respuesta", "seguimiento", "chat", review="2026-12-16", due="2026-12-16")
     tasks.add("Idea no ejecutable", "funcionalidad", "chat", due="2026-12-16")
     monkeypatch.setattr(core, "_donna_kawiil", lambda: d.Kawiil("http://example.invalid", "", "", ""))
     sent = []
-    monkeypatch.setattr(scheduler, "send_telegram", lambda text: sent.append(text) or len(sent) != 1)
+    monkeypatch.setattr(scheduler, "send_telegram", lambda text, **_: sent.append(text) or len(sent) != 1)
     scheduler.tick_donna(tasks.clock())
     assert len(sent) == 1
     scheduler.tick_donna(tasks.clock())
@@ -420,6 +423,56 @@ def test_scheduler_nudges_dedupe_and_retry_delivery(tasks, monkeypatch):
     monkeypatch.setattr(core, "_donna_registry", lambda: registry_reopened)
     scheduler.tick_donna(tasks.clock())
     assert len(sent) == 4 and tasks.get(stale)["status"] == "abierto"
+
+
+@pytest.mark.parametrize("configured,muted,telegram,app", [
+    (None, False, True, True),
+    ("app", False, False, True),
+    ("telegram", False, True, False),
+    ("telegram", True, False, True),
+    ("telegram,app", True, False, True),
+    ("invalid", False, False, True),
+])
+def test_scheduler_donna_channels_store_notices_without_push_subscriptions(
+        tasks, tmp_path, monkeypatch, configured, muted, telegram, app):
+    import louis_push
+    import scheduler
+
+    if configured is None:
+        monkeypatch.delenv("DONNA_NOTIFY_CHANNELS", raising=False)
+    else:
+        monkeypatch.setenv("DONNA_NOTIFY_CHANNELS", configured)
+    monkeypatch.setattr(louis_push, "STATE_DIR", tmp_path)
+    for key, name in {
+        "INBOX_FILE": "notifs.json", "INBOX_LOCK_FILE": "notifs.lock",
+        "SUBS_FILE": "push_subs.json", "TELEGRAM_OFF_FLAG": "telegram_off",
+    }.items():
+        monkeypatch.setattr(louis_push, key, tmp_path / name)
+    if muted:
+        louis_push.TELEGRAM_OFF_FLAG.touch()
+        assert not louis_push.telegram_muted()
+    monkeypatch.setattr(louis_push, "notify_async", louis_push.notify)
+    monkeypatch.setattr(louis_push, "_send_one", lambda *_a, **_kw: pytest.fail("no hay suscriptores"))
+    monkeypatch.setattr(core, "_donna_kawiil", lambda: d.Kawiil("http://example.invalid", "", "", ""))
+    monkeypatch.setattr(core, "load_env_file", lambda _: {"TELEGRAM_BOT_TOKEN": "mock", "TELEGRAM_CHAT_ID": "mock"})
+    sent = []
+    monkeypatch.setattr(core, "http_post_json", lambda _url, *, body, **_kw: sent.append(body["text"]))
+    tasks.add("Revisar expediente", "pendiente", "chat", due=NOW.date().isoformat())
+    done, _ = tasks.add("Trabajo delegado", "pendiente", "chat")
+    tasks.dispatched(done, str(uuid4()))
+    tasks.record_poll(done, state="completed", result="Archivo listo")
+
+    scheduler.tick_donna(NOW)
+    scheduler.tick_donna(NOW)
+
+    assert len(sent) == (2 if telegram else 0)
+    inbox = louis_push.inbox_list()
+    assert len(inbox) == (2 if app else 0)
+    if app:
+        assert {notice["title"] for notice in inbox} == {
+            "📋 Vencimiento 2026-12-08", "📋 Terminó el trabajo del agente",
+        }
+        assert any("Archivo listo" in notice["body"] for notice in inbox)
 
 
 class MockResponse:

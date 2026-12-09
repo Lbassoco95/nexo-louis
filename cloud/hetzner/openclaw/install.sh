@@ -149,6 +149,7 @@ log "Generando $ENV_OUT (consumido por openclaw.service Y telegram-bridge.servic
   [[ -n "${KAWIIL_DISPATCH_TOKEN:-}" ]]   && echo "KAWIIL_DISPATCH_TOKEN=${KAWIIL_DISPATCH_TOKEN}"
   [[ -n "${KAWIIL_API_TOKEN:-}" ]]        && echo "KAWIIL_API_TOKEN=${KAWIIL_API_TOKEN}"
   [[ -n "${KAWIIL_ORCHESTRATOR_USER_ID:-}" ]] && echo "KAWIIL_ORCHESTRATOR_USER_ID=${KAWIIL_ORCHESTRATOR_USER_ID}"
+  [[ -n "${DONNA_NOTIFY_CHANNELS:-}" ]]   && echo "DONNA_NOTIFY_CHANNELS=${DONNA_NOTIFY_CHANNELS}"
   [[ -n "${DEEPSEEK_API_KEY:-}" ]]        && echo "DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}"
   for k in "${KEEP_VARS[@]}"; do
     [[ -n "${KEEP[$k]}" ]] && echo "${k}=${KEEP[$k]}"
